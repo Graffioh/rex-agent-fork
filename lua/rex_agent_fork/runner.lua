@@ -111,11 +111,15 @@ if not session_id or session_id == "" then
 end
 
 if not session_id or session_id == "" then
+  log("session_not_found for " .. tostring(block_id))
   return { ok = false, err = "session_not_found" }
 end
 
 local info, ierr = fork.inspect_agent(session_id, block_id, cfg)
 if not info then
+  if ierr then
+    log("inspect_agent failed (" .. tostring(block_id) .. "): " .. tostring(ierr))
+  end
   return { ok = false, err = ierr or "not_an_agent_pane" }
 end
 

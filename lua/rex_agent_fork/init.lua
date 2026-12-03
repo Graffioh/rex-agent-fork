@@ -85,6 +85,14 @@ local function spawn_remote_router(cfg, params)
   table.insert(argv, "route")
   table.insert(argv, "--block-id")
   table.insert(argv, tostring(params.block_id or ""))
+  if params.server and params.server ~= "" then
+    table.insert(argv, "--server")
+    table.insert(argv, tostring(params.server))
+  end
+  if params.session_id and params.session_id ~= "" then
+    table.insert(argv, "--session-id")
+    table.insert(argv, tostring(params.session_id))
+  end
   table.insert(argv, "--client-id")
   table.insert(argv, tostring(params.client_id or ""))
   table.insert(argv, "--delay-ms")
@@ -97,13 +105,24 @@ local function spawn_remote_router(cfg, params)
   end
 end
 
--- Check whether (session_id, block_id) lives on THIS server; if so, spawn
--- runner.lua directly only when it runs a supported agent CLI. Otherwise,
--- route across configured remote Rex hosts via `rex-agent-fork route`.
+-- Check whether the focused block runs a supported agent CLI and whether it lives
+-- locally or on a remote Rex server (`ctx.server` is set when Rex.app proxies a
+-- home-server action for a remote pane). Non-agent panes return immediately with
+-- zero subprocesses.
 local function dispatch_trigger(ctx, cfg, delay_ms)
   if not ctx.block_id or ctx.block_id == "" then
+    log_error(
+      cfg,
+      "dispatch_trigger: missing ctx.block_id (session="
+        .. tostring(ctx.session_id)
+        .. ", server="
+        .. tostring(ctx.server)
+        .. ")"
+    )
     return
   end
+
+  local is_remote = (type(ctx.server) == "string" and ctx.server ~= "")
 
   if ctx.session_id and ctx.session_id ~= "" then
     local proc = rex.call("com.superlogical.terminal.process", {
@@ -115,18 +134,30 @@ local function dispatch_trigger(ctx, cfg, delay_ms)
       if not detect.from_process(proc, cfg.agents) then
         return
       end
-      spawn_local_runner(cfg, {
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        client_id = ctx.client_id or "",
-        delay_ms = delay_ms,
-      })
+      if is_remote then
+        spawn_remote_router(cfg, {
+          server = ctx.server,
+          session_id = ctx.session_id,
+          block_id = ctx.block_id,
+          client_id = ctx.client_id or "",
+          delay_ms = delay_ms,
+        })
+      else
+        spawn_local_runner(cfg, {
+          session_id = ctx.session_id,
+          block_id = ctx.block_id,
+          client_id = ctx.client_id or "",
+          delay_ms = delay_ms,
+        })
+      end
       return
     end
   end
 
-  -- Block is not on the local server; route to the owning remote Rex host.
+  -- Block is not on the local server (or process probe failed); route to the owning remote Rex host.
   spawn_remote_router(cfg, {
+    server = is_remote and ctx.server or "",
+    session_id = ctx.session_id or "",
     block_id = ctx.block_id,
     client_id = ctx.client_id or "",
     delay_ms = delay_ms,

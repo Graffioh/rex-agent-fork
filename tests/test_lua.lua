@@ -155,4 +155,77 @@ check(#cfg_custom.copy_keys == 1 and cfg_custom.copy_keys[1] == "ctrl+shift+c", 
 local cli_bin = util.resolve_cli_bin(config.defaults)
 check(cli_bin ~= nil and cli_bin:find("rex-agent-fork", 1, true) ~= nil, "resolves unified rex-agent-fork CLI")
 
+-- 10. Remote vs local trigger routing (`ctx.server` must route to remote router, not local runner.lua)
+local orig_rex = _G.rex
+local registered_actions = {}
+local spawned_argvs = {}
+local queued_client = {}
+local mock_proc = nil
+
+_G.rex = {
+  action = function(spec)
+    registered_actions[spec.name] = spec
+  end,
+  bind = function() end,
+  client = {
+    queue = function(act)
+      table.insert(queued_client, act)
+    end,
+  },
+  call = function(method)
+    if method == "com.superlogical.terminal.process" then
+      return mock_proc
+    end
+    return nil
+  end,
+  exec = {
+    start = function(argv)
+      table.insert(spawned_argvs, argv)
+      return true
+    end,
+  },
+}
+
+local init_mod = require("rex_agent_fork")
+init_mod.setup({ cli_bin = repo_root .. "/bin/rex-agent-fork" })
+
+-- 10a. Remote agent pane (`ctx.server` set): must spawn `route --server remote-box`, NOT `runner.lua`
+mock_proc = { foreground = { name = "agy", invoked_path = "/usr/bin/agy", cwd = "/work", pid = 42 } }
+registered_actions.agent_fork_copy.run({
+  server = "remote-box",
+  session_id = "session:remote-1",
+  block_id = "block:remote-1",
+  client_id = "client:mac",
+})
+check(queued_client[#queued_client] == "pane.copy", "agent_fork_copy queues pane.copy")
+check(#spawned_argvs == 1, "remote agent pane spawns 1 router subprocess")
+local remote_argv_str = table.concat(spawned_argvs[1], " ")
+check(remote_argv_str:find("route", 1, true) ~= nil, "remote agent pane invokes route")
+check(remote_argv_str:find("--server remote-box", 1, true) ~= nil, "remote agent pane passes --server")
+check(remote_argv_str:find("--session-id session:remote-1", 1, true) ~= nil, "remote agent pane passes --session-id")
+check(remote_argv_str:find("runner.lua", 1, true) == nil, "remote agent pane must NOT invoke local runner.lua")
+
+-- 10b. Remote non-agent pane (`ctx.server` set, plain shell): zero subprocesses
+spawned_argvs = {}
+mock_proc = { foreground = { name = "zsh", cwd = "/work", pid = 43 } }
+registered_actions.agent_fork_copy.run({
+  server = "remote-box",
+  session_id = "session:remote-1",
+  block_id = "block:remote-2",
+})
+check(#spawned_argvs == 0, "remote non-agent pane spawns zero subprocesses")
+
+-- 10c. Local agent pane (`ctx.server` nil): invokes local `runner.lua`
+spawned_argvs = {}
+mock_proc = { foreground = { name = "claude", invoked_path = "/usr/bin/claude", cwd = "/work", pid = 44 } }
+registered_actions.agent_fork_copy.run({
+  session_id = "session:local-1",
+  block_id = "block:local-1",
+})
+check(#spawned_argvs == 1, "local agent pane spawns 1 local runner subprocess")
+local local_argv_str = table.concat(spawned_argvs[1], " ")
+check(local_argv_str:find("runner.lua", 1, true) ~= nil, "local agent pane invokes runner.lua")
+
+_G.rex = orig_rex
+
 return { ok = true, checks_passed = passed }

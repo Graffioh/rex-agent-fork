@@ -776,8 +776,19 @@ def _find_owner(rex_bin: str, block_id: str, sdir: Path, probe_timeout_s: float)
     return (None, None)
 
 
-def _remote_is_agent(rex_bin: str, host_label: str, session_id: str, block_id: str) -> bool:
-    """Confirm the remote pane runs a supported agent CLI BEFORE shipping clipboard text."""
+def _remote_is_agent(
+    rex_bin: str,
+    host_label: str,
+    session_id: str,
+    block_id: str,
+    *,
+    log_errors: bool = True,
+) -> tuple[bool, bool]:
+    """Confirm the remote pane runs a supported agent CLI BEFORE shipping clipboard text.
+
+    Returns `(rpc_ok, is_agent)` so callers can distinguish a valid host replying
+    `is_agent: false` from an unreachable/unknown host label.
+    """
     try:
         r = subprocess.run(
             [
@@ -799,14 +810,19 @@ def _remote_is_agent(rex_bin: str, host_label: str, session_id: str, block_id: s
             check=False,
         )
         if r.returncode != 0 or not r.stdout.strip():
-            _route_log(
-                f"remote '{host_label}' agent_fork_check failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}"
-            )
-            return False
-        return bool(json.loads(r.stdout).get("is_agent"))
+            if log_errors:
+                _route_log(
+                    f"remote '{host_label}' agent_fork_check failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}"
+                )
+            return (False, False)
+        parsed = json.loads(r.stdout)
+        if not isinstance(parsed, dict):
+            return (False, False)
+        return (True, bool(parsed.get("is_agent")))
     except Exception as exc:
-        _route_log(f"remote '{host_label}' agent_fork_check error: {exc}")
-        return False
+        if log_errors:
+            _route_log(f"remote '{host_label}' agent_fork_check error: {exc}")
+        return (False, False)
 
 
 def cmd_route(args: argparse.Namespace) -> int:
@@ -819,9 +835,33 @@ def cmd_route(args: argparse.Namespace) -> int:
         time.sleep(args.delay_ms / 1000.0)
 
     sdir = state_dir()
-    host_label, resolved_sid = _find_owner(rex_bin, args.block_id, sdir, args.probe_timeout)
+    host_label: str | None = None
+    resolved_sid: str | None = None
+    verified_agent = False
+
+    # Fast path: when Rex.app supplied `ctx.server` + `ctx.session_id`, verify
+    # directly against that host first (skips probing every host in `rex hosts`).
+    if args.server and args.session_id:
+        rpc_ok, is_agent = _remote_is_agent(
+            rex_bin, args.server, args.session_id, args.block_id, log_errors=False
+        )
+        if rpc_ok:
+            if not is_agent:
+                return 0
+            host_label = args.server
+            resolved_sid = args.session_id
+            verified_agent = True
+            try:
+                ensure_private_dir(sdir)
+                (sdir / "last_host").write_text(host_label + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
     if not resolved_sid:
-        return 0
+        host_label, resolved_sid = _find_owner(rex_bin, args.block_id, sdir, args.probe_timeout)
+        if not resolved_sid:
+            _route_log(f"owner not found for {args.block_id} (rex={rex_bin}, hint={args.server or '-'})")
+            return 0
 
     if host_label is None:
         cmd = [
@@ -835,11 +875,15 @@ def cmd_route(args: argparse.Namespace) -> int:
         if args.client_id:
             cmd.append(f"client_id={args.client_id}")
         r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            _route_log(f"local runner failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}")
         return r.returncode
 
     # Privacy gate: never read or transmit local clipboard for non-agent remote panes.
-    if not _remote_is_agent(rex_bin, host_label, resolved_sid, args.block_id):
-        return 0
+    if not verified_agent:
+        rpc_ok, is_agent = _remote_is_agent(rex_bin, host_label, resolved_sid, args.block_id)
+        if not (rpc_ok and is_agent):
+            return 0
 
     text = _read_system_clipboard()
     r = subprocess.run(
@@ -1469,6 +1513,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rt = sub.add_parser("route", help="Internal parallel multi-host router invoked by Rex init.lua")
     p_rt.add_argument("--block-id", required=True)
+    p_rt.add_argument("--server", default="")
+    p_rt.add_argument("--session-id", default="")
     p_rt.add_argument("--client-id", default="")
     p_rt.add_argument("--delay-ms", type=int, default=0)
     p_rt.add_argument("--rex-bin", default="")
