@@ -352,7 +352,16 @@ function M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts
       return nil, "failed to write prompt request: " .. tostring(werr)
     end
 
-    local cmd = { cli_bin, "prompt", "--request", req_path, "--result", res_path }
+    local cmd = {}
+    if cfg.python_bin and util.file_exists(cfg.python_bin) then
+      table.insert(cmd, cfg.python_bin)
+    end
+    table.insert(cmd, cli_bin)
+    table.insert(cmd, "prompt")
+    table.insert(cmd, "--request")
+    table.insert(cmd, req_path)
+    table.insert(cmd, "--result")
+    table.insert(cmd, res_path)
     if use_client_paste then
       table.insert(cmd, "--read-paste")
       table.insert(cmd, "--ready")

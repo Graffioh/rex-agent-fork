@@ -34,6 +34,19 @@ local function write_temp_text(state_dir, text)
   return path
 end
 
+local function log_error(cfg, msg)
+  local sdir = cfg and cfg.state_dir
+  if not sdir or sdir == "" then
+    return
+  end
+  util.ensure_dir_0700(sdir)
+  local f = io.open(sdir .. "/runner.log", "a")
+  if f then
+    f:write(os.date("%Y-%m-%d %H:%M:%S ") .. "[rex-agent-fork init] " .. tostring(msg) .. "\n")
+    f:close()
+  end
+end
+
 local function spawn_local_runner(cfg, params)
   local runner = util.module_dir() .. "/runner.lua"
   local argv = {
@@ -44,28 +57,44 @@ local function spawn_local_runner(cfg, params)
   if cfg.cli_bin and cfg.cli_bin ~= "" then
     params.cli_bin = cfg.cli_bin
   end
+  if cfg.python_bin and cfg.python_bin ~= "" then
+    params.python_bin = cfg.python_bin
+  end
   for k, v in pairs(params) do
     if v ~= nil and v ~= "" then
       table.insert(argv, tostring(k) .. "=" .. tostring(v))
     end
   end
-  rex.exec.start(argv, { detach = true })
+  local h, err = rex.exec.start(argv, { detach = true })
+  if not h then
+    log_error(cfg, "spawn_local_runner failed: " .. tostring(err))
+  end
 end
 
 local function spawn_remote_router(cfg, params)
   local cli_bin = util.resolve_cli_bin(cfg)
   if not cli_bin then
+    log_error(cfg, "spawn_remote_router: cli_bin not found")
     return
   end
-  local argv = {
-    cli_bin,
-    "route",
-    "--block-id", tostring(params.block_id or ""),
-    "--client-id", tostring(params.client_id or ""),
-    "--delay-ms", tostring(params.delay_ms or 0),
-    "--rex-bin", util.resolve_rex_bin(cfg),
-  }
-  rex.exec.start(argv, { detach = true })
+  local argv = {}
+  if cfg.python_bin and util.file_exists(cfg.python_bin) then
+    table.insert(argv, cfg.python_bin)
+  end
+  table.insert(argv, cli_bin)
+  table.insert(argv, "route")
+  table.insert(argv, "--block-id")
+  table.insert(argv, tostring(params.block_id or ""))
+  table.insert(argv, "--client-id")
+  table.insert(argv, tostring(params.client_id or ""))
+  table.insert(argv, "--delay-ms")
+  table.insert(argv, tostring(params.delay_ms or 0))
+  table.insert(argv, "--rex-bin")
+  table.insert(argv, util.resolve_rex_bin(cfg))
+  local h, err = rex.exec.start(argv, { detach = true })
+  if not h then
+    log_error(cfg, "spawn_remote_router failed: " .. tostring(err))
+  end
 end
 
 -- Check whether (session_id, block_id) lives on THIS server; if so, spawn

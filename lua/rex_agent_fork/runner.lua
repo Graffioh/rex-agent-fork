@@ -29,8 +29,16 @@ local block_id = args.block_id
 local client_id = args.client_id
 local delay_ms = tonumber(args.delay_ms) or 0
 local cli_bin = args.cli_bin
+local python_bin = args.python_bin
 
-local cfg = config.load(cli_bin and cli_bin ~= "" and { cli_bin = cli_bin } or nil)
+local overrides = {}
+if cli_bin and cli_bin ~= "" then
+  overrides.cli_bin = cli_bin
+end
+if python_bin and python_bin ~= "" then
+  overrides.python_bin = python_bin
+end
+local cfg = config.load(overrides)
 
 local function log(msg)
   local line = "[rex-agent-fork] " .. tostring(msg) .. "\n"

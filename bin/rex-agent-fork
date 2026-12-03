@@ -130,11 +130,12 @@ def init_lua_snippet(cli_dst: Path) -> str:
     lua_dir = str(rex_config_dir() / "lua")
     path_prefix = lua_quote(f"{lua_dir}/?.lua;{lua_dir}/?/init.lua;")
     cli_val = lua_quote(str(cli_dst))
+    py_val = lua_quote(sys.executable)
     return "\n".join(
         [
             INIT_START,
             f"package.path = {path_prefix} .. package.path",
-            f'require("rex_agent_fork").setup({{ cli_bin = {cli_val} }})',
+            f'require("rex_agent_fork").setup({{ cli_bin = {cli_val}, python_bin = {py_val} }})',
             INIT_END,
         ]
     )
@@ -798,9 +799,13 @@ def _remote_is_agent(rex_bin: str, host_label: str, session_id: str, block_id: s
             check=False,
         )
         if r.returncode != 0 or not r.stdout.strip():
+            _route_log(
+                f"remote '{host_label}' agent_fork_check failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}"
+            )
             return False
         return bool(json.loads(r.stdout).get("is_agent"))
-    except Exception:
+    except Exception as exc:
+        _route_log(f"remote '{host_label}' agent_fork_check error: {exc}")
         return False
 
 

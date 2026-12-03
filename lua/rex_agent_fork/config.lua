@@ -68,6 +68,7 @@ M.defaults = {
 
   -- Optional explicit binary overrides (set automatically by `rex-agent-fork install`).
   cli_bin = nil,
+  python_bin = nil,
   rex_bin = nil,
 
   -- Private state directory (0700) for per-pane session hooks and transient files.
