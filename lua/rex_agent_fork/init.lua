@@ -1,0 +1,210 @@
+-- Rex init.lua entrypoint for rex-agent-fork (zero-daemon, on-demand architecture).
+--
+-- Installed automatically by `rex-agent-fork install`:
+--   package.path = "/path/to/rex/lua/?.lua;/path/to/rex/lua/?/init.lua;" .. package.path
+--   require("rex_agent_fork").setup({ cli_bin = "/path/to/rex-agent-fork" })
+
+local adapters = require("rex_agent_fork.adapters")
+local config = require("rex_agent_fork.config")
+local detect = require("rex_agent_fork.detect")
+local fork = require("rex_agent_fork.fork")
+local util = require("rex_agent_fork.util")
+
+local M = {
+  adapters = adapters,
+  config = config,
+  detect = detect,
+  fork = fork,
+  util = util,
+}
+
+local text_seq = 0
+
+local function write_temp_text(state_dir, text)
+  text_seq = text_seq + 1
+  local tmp_dir = state_dir .. "/tmp"
+  util.ensure_dir_0700(tmp_dir)
+  local path = tmp_dir .. "/text-" .. tostring(os.time()) .. "-" .. tostring(text_seq) .. ".txt"
+  local f, err = io.open(path, "w")
+  if not f then
+    return nil, err
+  end
+  f:write(text)
+  f:close()
+  return path
+end
+
+local function spawn_local_runner(cfg, params)
+  local runner = util.module_dir() .. "/runner.lua"
+  local argv = {
+    util.resolve_rex_bin(cfg),
+    "do",
+    runner,
+  }
+  if cfg.cli_bin and cfg.cli_bin ~= "" then
+    params.cli_bin = cfg.cli_bin
+  end
+  for k, v in pairs(params) do
+    if v ~= nil and v ~= "" then
+      table.insert(argv, tostring(k) .. "=" .. tostring(v))
+    end
+  end
+  rex.exec.start(argv, { detach = true })
+end
+
+local function spawn_remote_router(cfg, params)
+  local cli_bin = util.resolve_cli_bin(cfg)
+  if not cli_bin then
+    return
+  end
+  local argv = {
+    cli_bin,
+    "route",
+    "--block-id", tostring(params.block_id or ""),
+    "--client-id", tostring(params.client_id or ""),
+    "--delay-ms", tostring(params.delay_ms or 0),
+    "--rex-bin", util.resolve_rex_bin(cfg),
+  }
+  rex.exec.start(argv, { detach = true })
+end
+
+-- Check whether (session_id, block_id) lives on THIS server; if so, spawn
+-- runner.lua directly only when it runs a supported agent CLI. Otherwise,
+-- route across configured remote Rex hosts via `rex-agent-fork route`.
+local function dispatch_trigger(ctx, cfg, delay_ms)
+  if not ctx.block_id or ctx.block_id == "" then
+    return
+  end
+
+  if ctx.session_id and ctx.session_id ~= "" then
+    local proc = rex.call("com.superlogical.terminal.process", {
+      session_id = ctx.session_id,
+      block_id = ctx.block_id,
+      args = {},
+    })
+    if proc then
+      if not detect.from_process(proc, cfg.agents) then
+        return
+      end
+      spawn_local_runner(cfg, {
+        session_id = ctx.session_id,
+        block_id = ctx.block_id,
+        client_id = ctx.client_id or "",
+        delay_ms = delay_ms,
+      })
+      return
+    end
+  end
+
+  -- Block is not on the local server; route to the owning remote Rex host.
+  spawn_remote_router(cfg, {
+    block_id = ctx.block_id,
+    client_id = ctx.client_id or "",
+    delay_ms = delay_ms,
+  })
+end
+
+function M.setup(opts)
+  local cfg = config.load(opts)
+
+  -- Bound to Cmd+C by default:
+  --   * Always copies selection to clipboard via `pane.copy`.
+  --   * Outside agent panes, returns immediately with zero subprocesses (local)
+  --     and never sends clipboard text to non-agent remote panes.
+  --   * Inside Claude Code, Codex, or agy, opens the floating fork prompt pane.
+  rex.action{
+    name = "agent_fork_copy",
+    title = "Agent Fork: Copy (or Fork in Agent Panes)",
+    run = function(ctx)
+      rex.client.queue("pane.copy")
+      local live_cfg = config.load(opts)
+      dispatch_trigger(ctx, live_cfg, live_cfg.copy_delay_ms or 120)
+    end,
+  }
+
+  -- Manual trigger (default Alt+Shift+F): opens the floating fork prompt from
+  -- the current clipboard without modifying clipboard selection.
+  rex.action{
+    name = "agent_fork",
+    title = "Agent Fork: Open Floating Fork Prompt",
+    run = function(ctx)
+      local live_cfg = config.load(opts)
+      dispatch_trigger(ctx, live_cfg, 0)
+    end,
+  }
+
+  -- Privacy probe called by remote `rex-agent-fork route` BEFORE sending clipboard text.
+  rex.action{
+    name = "agent_fork_check",
+    title = "Agent Fork: Check Whether Pane Runs an Agent CLI",
+    run = function(ctx, args)
+      args = args or {}
+      local live_cfg = config.load(opts)
+      local session_id = args.session_id or ctx.session_id or ""
+      local block_id = args.block_id or ctx.block_id or ""
+      if session_id == "" or block_id == "" then
+        return { is_agent = false }
+      end
+      local info = fork.inspect_agent(session_id, block_id, live_cfg)
+      return {
+        is_agent = (info ~= nil),
+        agent = info and info.agent or nil,
+      }
+    end,
+  }
+
+  -- Remote entrypoint called by `rex-agent-fork route` via stdin (`--args -`)
+  -- once `agent_fork_check` confirms the target pane runs a supported agent CLI.
+  rex.action{
+    name = "agent_fork_text",
+    title = "Agent Fork: Open Floating Fork Prompt with Text",
+    run = function(ctx, args)
+      args = args or {}
+      local live_cfg = config.load(opts)
+      local session_id = args.session_id or ctx.session_id or ""
+      local block_id = args.block_id or ctx.block_id or ""
+      local text = args.text or ""
+      if session_id == "" or block_id == "" then
+        return { ok = false, err = "session_id and block_id are required" }
+      end
+
+      -- Verify agent pane BEFORE writing any clipboard text to disk or spawning runner.
+      local info = fork.inspect_agent(session_id, block_id, live_cfg)
+      if not info then
+        return { ok = false, err = "not_an_agent_pane" }
+      end
+
+      local text_file = nil
+      if type(text) == "string" and text ~= "" then
+        text_file = write_temp_text(live_cfg.state_dir, text)
+      end
+
+      spawn_local_runner(live_cfg, {
+        session_id = session_id,
+        block_id = block_id,
+        client_id = args.client_id or ctx.client_id or "",
+        text_file = text_file or "",
+        delay_ms = 0,
+      })
+      return { ok = true }
+    end,
+  }
+
+  if type(cfg.copy_keys) == "table" then
+    for _, key in ipairs(cfg.copy_keys) do
+      if type(key) == "string" and key ~= "" then
+        rex.bind(key, "agent_fork_copy")
+      end
+    end
+  elseif type(cfg.copy_keys) == "string" and cfg.copy_keys ~= "" then
+    rex.bind(cfg.copy_keys, "agent_fork_copy")
+  end
+
+  if cfg.hotkey and type(cfg.hotkey) == "string" and cfg.hotkey ~= "" then
+    rex.bind(cfg.hotkey, "agent_fork")
+  end
+
+  return cfg
+end
+
+return M

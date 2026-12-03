@@ -1,0 +1,1490 @@
+#!/usr/bin/env python3
+"""rex-agent-fork — Copy or natively fork Claude Code, Codex, and agy panes in Rex.
+
+Single zero-dependency Python 3.9+ executable providing both user commands
+(`install`, `uninstall`, `status`) and internal Rex plumbing (`prompt`,
+`route`, `hook`). No always-on background daemon is required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+INIT_START = "-- >>> rex-agent-fork >>>"
+INIT_END = "-- <<< rex-agent-fork <<<"
+HOOK_MARKERS = ("rex-agent-fork-hook", "rex-agent-fork hook")
+
+
+# ---------------------------------------------------------------------------
+# Shared path & Rex discovery helpers
+# ---------------------------------------------------------------------------
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def rex_config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "rex"
+    return Path.home() / ".config" / "rex"
+
+
+def state_dir() -> Path:
+    override = os.environ.get("REX_AGENT_FORK_STATE_DIR")
+    if override:
+        return Path(override)
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return Path(xdg) / "rex-agent-fork"
+    return Path.home() / ".local" / "state" / "rex-agent-fork"
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def bin_dir(override: str | None = None) -> Path:
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "bin"
+
+
+def runner_lua_path() -> Path:
+    installed = rex_config_dir() / "lua" / "rex_agent_fork" / "runner.lua"
+    if installed.exists():
+        return installed
+    return repo_root() / "lua" / "rex_agent_fork" / "runner.lua"
+
+
+def find_rex_bin(explicit: str | None = None) -> str | None:
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    env_dir = os.environ.get("REX_BIN_DIR")
+    if env_dir:
+        candidates.append(str(Path(env_dir) / "rex"))
+    found = shutil.which("rex")
+    if found:
+        candidates.append(found)
+    home = Path.home()
+    candidates.extend(
+        [
+            str(
+                home
+                / "Library"
+                / "Application Support"
+                / "com.superlogical.rex"
+                / "RexServer"
+                / "Versions"
+                / "Current"
+                / "Rex Server.app"
+                / "Contents"
+                / "MacOS"
+                / "rex"
+            ),
+            "/Applications/Rex.app/Contents/MacOS/rex",
+            "/usr/bin/rex",
+            "/usr/local/bin/rex",
+            "/opt/homebrew/bin/rex",
+            str(home / ".local" / "bin" / "rex"),
+        ]
+    )
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def lua_quote(s: str) -> str:
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{escaped}"'
+
+
+def sanitize_id(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value)
+
+
+# ---------------------------------------------------------------------------
+# Installer / uninstaller / status
+# ---------------------------------------------------------------------------
+
+
+def init_lua_snippet(cli_dst: Path) -> str:
+    lua_dir = str(rex_config_dir() / "lua")
+    path_prefix = lua_quote(f"{lua_dir}/?.lua;{lua_dir}/?/init.lua;")
+    cli_val = lua_quote(str(cli_dst))
+    return "\n".join(
+        [
+            INIT_START,
+            f"package.path = {path_prefix} .. package.path",
+            f'require("rex_agent_fork").setup({{ cli_bin = {cli_val} }})',
+            INIT_END,
+        ]
+    )
+
+
+def default_user_config_lua() -> str:
+    return """-- User overrides for rex-agent-fork (loaded by Rex init.lua and runner.lua).
+return {
+  -- Geometry [x, y, w, h] (fractions of window) for the floating prompt pane.
+  float_bounds = { 0.18, 0.22, 0.64, 0.46 },
+
+  -- Default split direction: "right" or "down".
+  default_split = "right",
+
+  -- Split ratio for the existing pane (0.1 to 0.9).
+  split_ratio = 0.5,
+
+  -- Seconds before an unanswered floating prompt dismisses itself.
+  prompt_timeout = 60,
+
+  -- Antigravity CLI fork strategy: "slash_fork" (native /fork, default) or "context".
+  agy_fork_mode = "slash_fork",
+
+  -- Copy shortcut(s) that trigger copy + floating fork prompt inside agent panes.
+  -- Outside agent panes, Cmd+C behaves like normal pane.copy. Set to {} to disable.
+  copy_keys = { "cmd+c" },
+
+  -- Milliseconds to wait after pane.copy before reading the clipboard.
+  copy_delay_ms = 120,
+
+  -- Manual hotkey to open the floating fork prompt from clipboard (false to disable).
+  hotkey = "alt+shift+f",
+
+  -- Enabled agent adapters.
+  agents = {
+    claude = true,
+    codex = true,
+    agy = true,
+  },
+}
+"""
+
+
+def update_init_lua(add: bool, cli_dst: Path) -> str:
+    cfg_dir = rex_config_dir()
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    init_path = cfg_dir / "init.lua"
+    existing = init_path.read_text(encoding="utf-8") if init_path.exists() else ""
+
+    lines = existing.splitlines()
+    start_idx = next((i for i, ln in enumerate(lines) if ln.strip() == INIT_START), None)
+    end_idx = (
+        next((i for i, ln in enumerate(lines[start_idx + 1 :], start=start_idx + 1) if ln.strip() == INIT_END), None)
+        if start_idx is not None
+        else None
+    )
+
+    if start_idx is not None and end_idx is None:
+        raise ValueError(
+            f"{init_path} has '{INIT_START}' without a matching '{INIT_END}'; refusing to edit automatically"
+        )
+
+    if start_idx is not None and end_idx is not None:
+        cleaned = lines[:start_idx] + lines[end_idx + 1 :]
+    else:
+        cleaned = list(lines)
+
+    while cleaned and cleaned[-1].strip() == "":
+        cleaned.pop()
+
+    if add:
+        if cleaned:
+            cleaned.append("")
+        cleaned.append(init_lua_snippet(cli_dst))
+        new_content = "\n".join(cleaned) + "\n"
+        if new_content == existing:
+            return f"unchanged {init_path}"
+        if init_path.exists():
+            shutil.copy2(init_path, init_path.with_suffix(".lua.bak"))
+        init_path.write_text(new_content, encoding="utf-8")
+        return f"updated {init_path}"
+    else:
+        if not init_path.exists():
+            return f"not present ({init_path})"
+        if start_idx is None:
+            return f"unchanged ({init_path})"
+        shutil.copy2(init_path, init_path.with_suffix(".lua.bak"))
+        new_content = ("\n".join(cleaned) + "\n") if cleaned else ""
+        init_path.write_text(new_content, encoding="utf-8")
+        return f"cleaned {init_path}"
+
+
+def load_json_file(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return data
+
+
+def write_json_file(path: Path, data: dict) -> bool:
+    """Atomically write JSON, preserving symlinks and permissions. Returns True if changed."""
+    target = path.resolve() if path.is_symlink() else path
+    rendered = json.dumps(data, indent=2) + "\n"
+    if target.exists():
+        try:
+            if target.read_text(encoding="utf-8") == rendered:
+                return False
+        except OSError:
+            pass
+        mode = stat.S_IMODE(target.stat().st_mode)
+    else:
+        mode = 0o600
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(target.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(rendered, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+    return True
+
+
+def _is_our_hook_command(cmd: str) -> bool:
+    return any(marker in cmd for marker in HOOK_MARKERS)
+
+
+def _strip_our_nested_hooks(entries: list) -> list:
+    kept = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            kept.append(entry)
+            continue
+        nested = entry.get("hooks")
+        if isinstance(nested, list):
+            filtered = [
+                h for h in nested if not (isinstance(h, dict) and _is_our_hook_command(str(h.get("command", ""))))
+            ]
+            if filtered:
+                updated = dict(entry)
+                updated["hooks"] = filtered
+                kept.append(updated)
+        elif not _is_our_hook_command(str(entry.get("command", ""))):
+            kept.append(entry)
+    return kept
+
+
+def _update_nested_hook_file(path: Path, agent: str, hook_cmd: str, remove: bool) -> str:
+    if remove and not path.exists():
+        return "not present"
+    data = load_json_file(path)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+    session_start = hooks.get("SessionStart", [])
+    if not isinstance(session_start, list):
+        session_start = []
+    session_start = _strip_our_nested_hooks(session_start)
+
+    if not remove:
+        session_start.append(
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{shlex.quote(hook_cmd)} hook {agent}",
+                        "timeout": 10,
+                    }
+                ]
+            }
+        )
+        hooks["SessionStart"] = session_start
+        data["hooks"] = hooks
+    else:
+        if session_start:
+            hooks["SessionStart"] = session_start
+        else:
+            hooks.pop("SessionStart", None)
+        if hooks:
+            data["hooks"] = hooks
+        else:
+            data.pop("hooks", None)
+
+    changed = write_json_file(path, data)
+    if not changed:
+        return f"unchanged ({path})"
+    return f"{'removed from' if remove else 'installed in'} {path}"
+
+
+def update_agy_hook(hook_cmd: str, remove: bool) -> str:
+    path = Path.home() / ".gemini" / "config" / "hooks.json"
+    if remove and not path.exists():
+        return "not present"
+    data = load_json_file(path)
+    if remove:
+        data.pop("rex-agent-fork", None)
+    else:
+        data["rex-agent-fork"] = {
+            "enabled": True,
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f"{shlex.quote(hook_cmd)} hook agy",
+                    "timeout": 10,
+                }
+            ],
+        }
+    changed = write_json_file(path, data)
+    if not changed:
+        return f"unchanged ({path})"
+    return f"{'removed from' if remove else 'installed in'} {path}"
+
+
+def link_or_copy(src: Path, dst: Path, copy: bool) -> None:
+    if not dst.is_symlink() and dst.exists() and src.resolve() == dst.resolve():
+        raise ValueError(f"source and destination are the same path: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    if copy:
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+    else:
+        os.symlink(src, dst)
+
+
+def cleanup_legacy_artifacts(bdir: Path) -> list[str]:
+    """Remove legacy daemon services and split helper binaries from earlier versions."""
+    cleaned: list[str] = []
+    for name in (
+        "rex-agent-fork-hook",
+        "rex-agent-fork-prompt",
+        "rex-agent-fork-route",
+        "rex-agent-fork-mac",
+    ):
+        p = bdir / name
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+            cleaned.append(str(p))
+
+    system = platform.system()
+    if system == "Linux":
+        svc = Path.home() / ".config" / "systemd" / "user" / "rex-agent-fork.service"
+        if svc.exists():
+            subprocess.run(["systemctl", "--user", "disable", "--now", "rex-agent-fork.service"], check=False)
+            svc.unlink(missing_ok=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+            cleaned.append(str(svc))
+    elif system == "Darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.rex-agent-fork.watcher.plist"
+        if plist.exists():
+            subprocess.run(["launchctl", "unload", str(plist)], check=False, stderr=subprocess.DEVNULL)
+            plist.unlink(missing_ok=True)
+            cleaned.append(str(plist))
+    return cleaned
+
+
+def _agent_present(binary: str, config_dir: Path) -> bool:
+    return shutil.which(binary) is not None or config_dir.exists()
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    root = repo_root()
+    src_lua = root / "lua" / "rex_agent_fork"
+    src_cli = root / "bin" / "rex-agent-fork"
+    if not src_lua.is_dir() or not src_cli.is_file():
+        print(
+            f"error: run `install` from a rex-agent-fork repository checkout (missing {src_lua})",
+            file=sys.stderr,
+        )
+        return 1
+
+    bdir = bin_dir(args.bin_dir)
+    cli_dst = bdir / "rex-agent-fork"
+    lua_dst = rex_config_dir() / "lua" / "rex_agent_fork"
+
+    if not cli_dst.is_symlink() and cli_dst.exists() and src_cli.resolve() == cli_dst.resolve():
+        print(
+            "error: cannot run `install` from the installed binary onto itself; run from the repo checkout",
+            file=sys.stderr,
+        )
+        return 1
+
+    link_or_copy(src_cli, cli_dst, args.copy)
+    link_or_copy(src_lua, lua_dst, args.copy)
+    if args.copy:
+        cli_dst.chmod(0o755)
+
+    legacy = cleanup_legacy_artifacts(bdir)
+    init_msg = update_init_lua(add=True, cli_dst=cli_dst)
+
+    user_cfg = rex_config_dir() / "rex_agent_fork_config.lua"
+    if not user_cfg.exists():
+        user_cfg.parent.mkdir(parents=True, exist_ok=True)
+        user_cfg.write_text(default_user_config_lua(), encoding="utf-8")
+        cfg_msg = f"created {user_cfg}"
+    else:
+        cfg_msg = f"kept existing {user_cfg}"
+
+    hook_cmd = str(cli_dst)
+    hook_results: list[tuple[str, str]] = []
+
+    def try_hook(name: str, fn) -> None:
+        try:
+            hook_results.append((name, fn()))
+        except Exception as exc:
+            hook_results.append((name, f"skipped (error: {exc})"))
+
+    if not args.no_claude and (args.all_hooks or _agent_present("claude", Path.home() / ".claude")):
+        try_hook(
+            "claude",
+            lambda: _update_nested_hook_file(Path.home() / ".claude" / "settings.json", "claude", hook_cmd, False),
+        )
+    else:
+        hook_results.append(("claude", "skipped (not installed; pass --all-hooks to force)"))
+
+    if not args.no_agy and (args.all_hooks or _agent_present("agy", Path.home() / ".gemini")):
+        try_hook("agy", lambda: update_agy_hook(hook_cmd, False))
+    else:
+        hook_results.append(("agy", "skipped (not installed; pass --all-hooks to force)"))
+
+    # Codex live sessions are already resolved from open FDs; keep Codex hook opt-in
+    # so we don't trigger Codex's `/hooks` trust prompt unnecessarily.
+    if args.codex_hook or args.all_hooks:
+        try_hook(
+            "codex",
+            lambda: _update_nested_hook_file(Path.home() / ".codex" / "hooks.json", "codex", hook_cmd, False),
+        )
+    else:
+        hook_results.append(("codex", "not needed (uses live FD lookup; pass --codex-hook to install hook)"))
+
+    rex_bin = find_rex_bin()
+    reload_msg = "skipped (rex not found)"
+    if rex_bin and not args.no_reload:
+        r = subprocess.run([rex_bin, "config", "reload"], capture_output=True, text=True, check=False)
+        reload_msg = "reloaded" if r.returncode == 0 else f"skipped ({r.stderr.strip() or 'server not running'})"
+
+    print("rex-agent-fork installed (zero-daemon mode):")
+    print(f"  cli        : {cli_dst}")
+    print(f"  lua module : {lua_dst}")
+    print(f"  init.lua   : {init_msg}")
+    print(f"  user config: {cfg_msg}")
+    for agent, msg in hook_results:
+        print(f"  {agent:10s} : {msg}")
+    print(f"  rex config : {reload_msg}")
+    if legacy:
+        print(f"  cleaned up : {', '.join(legacy)}")
+    print()
+    print("Usage:")
+    print("  Highlight text in Claude Code, Codex, or agy and press Cmd+C (or Alt+Shift+F):")
+    print("    - Esc   -> keep clipboard copy only")
+    print("    - Enter -> fork session into a split right pane (with optional prompt)")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    bdir = bin_dir(args.bin_dir)
+    legacy = cleanup_legacy_artifacts(bdir)
+
+    cli_dst = bdir / "rex-agent-fork"
+    if cli_dst.is_symlink() or cli_dst.is_file():
+        cli_dst.unlink()
+
+    lua_dst = rex_config_dir() / "lua" / "rex_agent_fork"
+    if lua_dst.is_symlink() or lua_dst.is_file():
+        lua_dst.unlink()
+    elif lua_dst.is_dir():
+        shutil.rmtree(lua_dst)
+
+    init_msg = update_init_lua(add=False, cli_dst=cli_dst)
+    hook_cmd = str(cli_dst)
+
+    def safe_remove(fn) -> str:
+        try:
+            return fn()
+        except Exception as exc:
+            return f"error ({exc})"
+
+    c_msg = safe_remove(
+        lambda: _update_nested_hook_file(Path.home() / ".claude" / "settings.json", "claude", hook_cmd, True)
+    )
+    x_msg = safe_remove(
+        lambda: _update_nested_hook_file(Path.home() / ".codex" / "hooks.json", "codex", hook_cmd, True)
+    )
+    a_msg = safe_remove(lambda: update_agy_hook(hook_cmd, True))
+
+    sdir = state_dir()
+    if sdir.exists():
+        shutil.rmtree(sdir, ignore_errors=True)
+
+    rex_bin = find_rex_bin()
+    if rex_bin and not args.no_reload:
+        subprocess.run([rex_bin, "config", "reload"], capture_output=True, check=False)
+
+    print("rex-agent-fork uninstalled:")
+    print(f"  init.lua   : {init_msg}")
+    print(f"  claude     : {c_msg}")
+    print(f"  codex      : {x_msg}")
+    print(f"  agy        : {a_msg}")
+    print(f"  state dir  : removed {sdir}")
+    print(f"  user config: kept {rex_config_dir() / 'rex_agent_fork_config.lua'} (delete manually if desired)")
+    if legacy:
+        print(f"  legacy     : removed {', '.join(legacy)}")
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    rex_bin = find_rex_bin()
+    lua_dst = rex_config_dir() / "lua" / "rex_agent_fork"
+    sdir = state_dir()
+    blocks_dir = sdir / "blocks"
+    tracked = sorted(blocks_dir.glob("*.json")) if blocks_dir.exists() else []
+    last_host = (sdir / "last_host").read_text(encoding="utf-8").strip() if (sdir / "last_host").exists() else "(none)"
+    print(f"rex binary   : {rex_bin or 'not found'}")
+    print(f"lua installed: {'yes (' + str(lua_dst) + ')' if lua_dst.exists() else 'no'}")
+    print(f"last host    : {last_host}")
+    print(f"tracked panes: {len(tracked)}")
+    for bf in tracked[-10:]:
+        try:
+            rec = json.loads(bf.read_text(encoding="utf-8"))
+            print(f"  - {rec.get('block_id')} -> {rec.get('agent')} ({rec.get('session_id')})")
+        except Exception:
+            continue
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `hook <claude|codex|agy>` (SessionStart tracker)
+# ---------------------------------------------------------------------------
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    block_id = os.environ.get("REX_BLOCK", "").strip()
+    if not block_id:
+        return 0
+
+    payload: dict = {}
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            raw = sys.stdin.read().strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
+    except Exception:
+        payload = {}
+
+    agent = args.agent.strip().lower()
+    session_id = None
+    for key in ("session_id", "conversationId", "conversation_id", "thread_id", "threadId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            session_id = val.strip()
+            break
+    if not session_id and agent == "agy":
+        session_id = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() or None
+    if not session_id and agent == "codex":
+        session_id = (os.environ.get("CODEX_THREAD_ID") or "").strip() or None
+    if not session_id:
+        return 0
+
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not cwd.strip():
+        workspaces = payload.get("workspacePaths")
+        if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str):
+            cwd = workspaces[0].strip()
+        else:
+            try:
+                cwd = os.getcwd()
+            except OSError:
+                cwd = ""
+
+    transcript = payload.get("transcript_path") or payload.get("transcriptPath")
+    if not isinstance(transcript, str) or not transcript.strip():
+        transcript = None
+
+    record = {
+        "agent": agent,
+        "block_id": block_id,
+        "session_id": session_id,
+        "cwd": cwd,
+        "transcript_path": transcript,
+        "updated_at": int(time.time()),
+    }
+
+    try:
+        sdir = state_dir()
+        ensure_private_dir(sdir)
+        blocks_dir = sdir / "blocks"
+        ensure_private_dir(blocks_dir)
+        stem = f"{sanitize_id(block_id)}__{sanitize_id(agent)}"
+        target = blocks_dir / f"{stem}.json"
+        tmp = blocks_dir / f"{stem}.json.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        return 0
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `route` (fast parallel multi-host router with privacy probe)
+# ---------------------------------------------------------------------------
+
+
+def _read_system_clipboard(max_bytes: int = 32768) -> str:
+    env = os.environ.copy()
+    env["LC_ALL"] = "en_US.UTF-8"
+    if platform.system() == "Darwin":
+        cmds = [["/usr/bin/pbpaste"]]
+    else:
+        cmds = [
+            ["wl-paste", "-n"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ]
+    for cmd in cmds:
+        if not os.path.isfile(cmd[0]) and shutil.which(cmd[0]) is None:
+            continue
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2, env=env, check=False)
+            if r.returncode == 0 and r.stdout:
+                raw_bytes = r.stdout.encode("utf-8")
+                if len(raw_bytes) > max_bytes:
+                    return raw_bytes[:max_bytes].decode("utf-8", errors="ignore") + "\n... [truncated]"
+                return r.stdout
+        except Exception:
+            continue
+    return ""
+
+
+def _route_log(msg: str) -> None:
+    sdir = state_dir()
+    line = f"[rex-agent-fork route] {msg}\n"
+    sys.stderr.write(line)
+    sys.stderr.flush()
+    try:
+        ensure_private_dir(sdir)
+        with (sdir / "runner.log").open("a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def _probe_host(rex_bin: str, host_label: str | None, block_id: str, timeout_s: float) -> tuple[str | None, str | None]:
+    cmd = [rex_bin, "--timeout", f"{timeout_s:.1f}s"]
+    if host_label is not None:
+        cmd.extend(["-S", host_label])
+    cmd.extend(["api", "call", "target.resolve", json.dumps({"kinds": ["session"], "queries": [block_id]})])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 1.0, check=False)
+        if r.returncode != 0 or not r.stdout.strip():
+            return (host_label, None)
+        data = json.loads(r.stdout)
+        results = data.get("results") or []
+        if results and results[0].get("status") == "resolved":
+            sid = (results[0].get("target") or {}).get("session_id")
+            if sid:
+                return (host_label, sid)
+    except Exception:
+        pass
+    return (host_label, None)
+
+
+def _list_remote_hosts(rex_bin: str) -> list[str]:
+    try:
+        r = subprocess.run(
+            [rex_bin, "--timeout", "2s", "api", "call", "hosts.list", "{}"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return []
+        data = json.loads(r.stdout)
+        labels: list[str] = []
+        seen: set[str] = set()
+        for h in data.get("hosts") or []:
+            lbl = h.get("label") or h.get("id")
+            if isinstance(lbl, str) and lbl and lbl not in seen:
+                seen.add(lbl)
+                labels.append(lbl)
+        return labels
+    except Exception:
+        return []
+
+
+def _find_owner(rex_bin: str, block_id: str, sdir: Path, probe_timeout_s: float) -> tuple[str | None, str | None]:
+    import concurrent.futures
+
+    _, local_sid = _probe_host(rex_bin, None, block_id, 1.5)
+    if local_sid:
+        return (None, local_sid)
+
+    hosts = _list_remote_hosts(rex_bin)
+    if not hosts:
+        return (None, None)
+
+    last_file = sdir / "last_host"
+    last = last_file.read_text(encoding="utf-8").strip() if last_file.exists() else ""
+    if last and last in hosts:
+        _, sid = _probe_host(rex_bin, last, block_id, probe_timeout_s)
+        if sid:
+            return (last, sid)
+        hosts = [h for h in hosts if h != last]
+
+    if not hosts:
+        return (None, None)
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(hosts), 16))
+    futures = [pool.submit(_probe_host, rex_bin, h, block_id, probe_timeout_s) for h in hosts]
+    try:
+        for fut in concurrent.futures.as_completed(futures, timeout=probe_timeout_s + 1.5):
+            host_label, sid = fut.result()
+            if sid and host_label:
+                try:
+                    ensure_private_dir(sdir)
+                    last_file.write_text(host_label + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+                pool.shutdown(wait=False, cancel_futures=True)
+                return (host_label, sid)
+    except concurrent.futures.TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return (None, None)
+
+
+def _remote_is_agent(rex_bin: str, host_label: str, session_id: str, block_id: str) -> bool:
+    """Confirm the remote pane runs a supported agent CLI BEFORE shipping clipboard text."""
+    try:
+        r = subprocess.run(
+            [
+                rex_bin,
+                "-S",
+                host_label,
+                "--timeout",
+                "4s",
+                "do",
+                "agent_fork_check",
+                "--args",
+                "-",
+                "--json",
+            ],
+            input=json.dumps({"session_id": session_id, "block_id": block_id}),
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        return bool(json.loads(r.stdout).get("is_agent"))
+    except Exception:
+        return False
+
+
+def cmd_route(args: argparse.Namespace) -> int:
+    rex_bin = find_rex_bin(args.rex_bin or None)
+    if not rex_bin:
+        _route_log("error: could not locate `rex` binary")
+        return 1
+
+    if args.delay_ms > 0:
+        time.sleep(args.delay_ms / 1000.0)
+
+    sdir = state_dir()
+    host_label, resolved_sid = _find_owner(rex_bin, args.block_id, sdir, args.probe_timeout)
+    if not resolved_sid:
+        return 0
+
+    if host_label is None:
+        cmd = [
+            rex_bin,
+            "do",
+            str(runner_lua_path()),
+            f"session_id={resolved_sid}",
+            f"block_id={args.block_id}",
+            "delay_ms=0",
+        ]
+        if args.client_id:
+            cmd.append(f"client_id={args.client_id}")
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return r.returncode
+
+    # Privacy gate: never read or transmit local clipboard for non-agent remote panes.
+    if not _remote_is_agent(rex_bin, host_label, resolved_sid, args.block_id):
+        return 0
+
+    text = _read_system_clipboard()
+    r = subprocess.run(
+        [
+            rex_bin,
+            "-S",
+            host_label,
+            "--timeout",
+            "6s",
+            "do",
+            "agent_fork_text",
+            "--args",
+            "-",
+        ],
+        input=json.dumps({"session_id": resolved_sid, "block_id": args.block_id, "text": text}),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r.returncode != 0:
+        _route_log(f"remote '{host_label}' dispatch failed: {(r.stderr or r.stdout).strip()}")
+    return r.returncode
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: `prompt` (zero-dependency floating raw-TTY TUI)
+# ---------------------------------------------------------------------------
+
+
+def cmd_prompt(args: argparse.Namespace) -> int:
+    import select
+    import signal
+    import termios
+    import tty
+    import unicodedata
+
+    RESET = "\x1b[0m"
+    BOLD = "\x1b[1m"
+    DIM = "\x1b[2m"
+    CYAN = "\x1b[36m"
+    YELLOW = "\x1b[33m"
+    GREEN = "\x1b[32m"
+
+    ALT_SCREEN_ON = "\x1b[?1049h"
+    ALT_SCREEN_OFF = "\x1b[?1049l"
+    BRACKETED_PASTE_ON = "\x1b[?2004h"
+    BRACKETED_PASTE_OFF = "\x1b[?2004l"
+    KITTY_KEYS_ON = "\x1b[>1u"
+    KITTY_KEYS_OFF = "\x1b[<u"
+    CURSOR_SHOW = "\x1b[?25h"
+    CURSOR_HIDE = "\x1b[?25l"
+    CLEAR_SCREEN = "\x1b[2J\x1b[H"
+
+    def char_width(ch: str) -> int:
+        if not ch or ord(ch) < 32 or ord(ch) == 127:
+            return 0
+        if unicodedata.combining(ch):
+            return 0
+        ea = unicodedata.east_asian_width(ch)
+        return 2 if ea in ("W", "F") else 1
+
+    def display_width(text: str) -> int:
+        return sum(char_width(ch) for ch in text)
+
+    def sanitize_line(text: str) -> str:
+        return "".join(ch for ch in text.replace("\t", "  ") if ord(ch) >= 32 and ord(ch) != 127)
+
+    def truncate_display(text: str, max_cols: int) -> str:
+        if max_cols <= 0:
+            return ""
+        if display_width(text) <= max_cols:
+            return text
+        if max_cols == 1:
+            return "…"
+        out: list[str] = []
+        used = 0
+        for ch in text:
+            w = char_width(ch)
+            if used + w > max_cols - 1:
+                break
+            out.append(ch)
+            used += w
+        out.append("…")
+        return "".join(out)
+
+    def wrap_text(text: str, width: int) -> list[str]:
+        if width <= 1:
+            return [""]
+        wrapped: list[str] = []
+        for raw_line in text.splitlines() or [""]:
+            line = sanitize_line(raw_line)
+            if not line:
+                wrapped.append("")
+                continue
+            cur: list[str] = []
+            used = 0
+            for ch in line:
+                w = char_width(ch)
+                if used + w > width and cur:
+                    wrapped.append("".join(cur))
+                    cur = [ch]
+                    used = w
+                else:
+                    cur.append(ch)
+                    used += w
+            if cur:
+                wrapped.append("".join(cur))
+        return wrapped or [""]
+
+    class PromptEditor:
+        def __init__(self) -> None:
+            self.text = ""
+            self.cursor = 0
+
+        def insert(self, s: str) -> None:
+            if not s:
+                return
+            s = s.replace("\r\n", "\n").replace("\r", "\n")
+            self.text = self.text[: self.cursor] + s + self.text[self.cursor :]
+            self.cursor += len(s)
+
+        def backspace(self) -> None:
+            if self.cursor > 0:
+                self.text = self.text[: self.cursor - 1] + self.text[self.cursor :]
+                self.cursor -= 1
+
+        def delete(self) -> None:
+            if self.cursor < len(self.text):
+                self.text = self.text[: self.cursor] + self.text[self.cursor + 1 :]
+
+        def delete_word_back(self) -> None:
+            if self.cursor == 0:
+                return
+            i = self.cursor
+            while i > 0 and self.text[i - 1] in (" ", "\t"):
+                i -= 1
+            while i > 0 and self.text[i - 1] not in (" ", "\t", "\n"):
+                i -= 1
+            if i == self.cursor and i > 0:
+                i -= 1
+            self.text = self.text[:i] + self.text[self.cursor :]
+            self.cursor = i
+
+        def kill_to_line_start(self) -> None:
+            ls = self.text.rfind("\n", 0, self.cursor) + 1
+            self.text = self.text[:ls] + self.text[self.cursor :]
+            self.cursor = ls
+
+        def kill_to_line_end(self) -> None:
+            le = self.text.find("\n", self.cursor)
+            if le == -1:
+                le = len(self.text)
+            self.text = self.text[: self.cursor] + self.text[le:]
+
+        def move_left(self) -> None:
+            if self.cursor > 0:
+                self.cursor -= 1
+
+        def move_right(self) -> None:
+            if self.cursor < len(self.text):
+                self.cursor += 1
+
+        def move_home(self) -> None:
+            self.cursor = self.text.rfind("\n", 0, self.cursor) + 1
+
+        def move_end(self) -> None:
+            le = self.text.find("\n", self.cursor)
+            self.cursor = len(self.text) if le == -1 else le
+
+        def move_vertical(self, delta: int) -> None:
+            ls = self.text.rfind("\n", 0, self.cursor) + 1
+            col = self.cursor - ls
+            if delta < 0:
+                if ls == 0:
+                    self.cursor = 0
+                    return
+                prev_end = ls - 1
+                prev_start = self.text.rfind("\n", 0, prev_end) + 1
+                self.cursor = min(prev_start + col, prev_end)
+            else:
+                le = self.text.find("\n", self.cursor)
+                if le == -1:
+                    self.cursor = len(self.text)
+                    return
+                next_start = le + 1
+                next_end = self.text.find("\n", next_start)
+                if next_end == -1:
+                    next_end = len(self.text)
+                self.cursor = min(next_start + col, next_end)
+
+        def layout_lines(self, width: int) -> tuple[list[str], int, int]:
+            width = max(1, width)
+            lines: list[str] = []
+            cur_chars: list[str] = []
+            used = 0
+            cur_row = 0
+            cur_col = 0
+            cursor_found = False
+
+            for idx, ch in enumerate(self.text):
+                if idx == self.cursor:
+                    cur_row = len(lines)
+                    cur_col = used
+                    cursor_found = True
+                if ch == "\n":
+                    lines.append("".join(cur_chars))
+                    cur_chars = []
+                    used = 0
+                    continue
+                if ord(ch) < 32 or ord(ch) == 127:
+                    continue
+                w = char_width(ch)
+                if used + w > width and cur_chars:
+                    lines.append("".join(cur_chars))
+                    cur_chars = [ch]
+                    used = w
+                    if idx == self.cursor:
+                        cur_row = len(lines)
+                        cur_col = 0
+                else:
+                    cur_chars.append(ch)
+                    used += w
+
+            lines.append("".join(cur_chars))
+            if not cursor_found:
+                cur_row = len(lines) - 1
+                cur_col = used
+            if cur_col >= width:
+                lines.append("")
+                cur_row = len(lines) - 1
+                cur_col = 0
+            return lines, cur_row, cur_col
+
+    def read_byte(fd: int, timeout: float | None = None) -> bytes:
+        if timeout is None:
+            return os.read(fd, 1)
+        r, _, _ = select.select([fd], [], [], timeout)
+        if not r:
+            return b""
+        return os.read(fd, 1)
+
+    def read_utf8_char(fd: int, first: bytes) -> str:
+        b0 = first[0]
+        if b0 < 0x80:
+            return first.decode("utf-8", errors="ignore")
+        if (b0 & 0xE0) == 0xC0:
+            need = 1
+        elif (b0 & 0xF0) == 0xE0:
+            need = 2
+        elif (b0 & 0xF8) == 0xF0:
+            need = 3
+        else:
+            return ""
+        buf = bytearray(first)
+        for _ in range(need):
+            nxt = read_byte(fd, 0.02)
+            if not nxt:
+                break
+            buf.extend(nxt)
+        return buf.decode("utf-8", errors="ignore")
+
+    KITTY_CTRL_MAP = {
+        "99": "cancel",      # Ctrl+C
+        "100": "cancel",     # Ctrl+D
+        "106": "newline",    # Ctrl+J
+        "97": "home",        # Ctrl+A
+        "101": "end",        # Ctrl+E
+        "117": "kill_start", # Ctrl+U
+        "107": "kill_end",   # Ctrl+K
+        "119": "del_word",   # Ctrl+W
+    }
+
+    def read_event(fd: int, wait_timeout: float | None = None) -> tuple[str, str]:
+        b = read_byte(fd, wait_timeout)
+        if not b:
+            return ("timeout", "") if wait_timeout is not None else ("cancel", "")
+
+        if b in (b"\x03", b"\x04"):
+            return ("cancel", "")
+        if b == b"\r":
+            return ("submit", "")
+        if b == b"\n":
+            return ("newline", "")
+        if b == b"\t":
+            return ("toggle_split", "")
+        if b in (b"\x7f", b"\x08"):
+            return ("backspace", "")
+        if b == b"\x01":
+            return ("home", "")
+        if b == b"\x05":
+            return ("end", "")
+        if b == b"\x15":
+            return ("kill_start", "")
+        if b == b"\x0b":
+            return ("kill_end", "")
+        if b == b"\x17":
+            return ("del_word", "")
+
+        if b == b"\x1b":
+            nxt = read_byte(fd, 0.025)
+            if not nxt:
+                return ("cancel", "")
+            if nxt in (b"\r", b"\n"):
+                return ("newline", "")
+            if nxt == b"[":
+                seq = bytearray()
+                while len(seq) < 32:
+                    c = read_byte(fd, 0.02)
+                    if not c:
+                        break
+                    seq.extend(c)
+                    if 0x40 <= c[0] <= 0x7E:
+                        break
+                s = seq.decode("ascii", errors="ignore")
+                if s == "200~":
+                    pasted = bytearray()
+                    end_marker = b"\x1b[201~"
+                    while True:
+                        c = read_byte(fd, 5.0)
+                        if not c:
+                            break
+                        pasted.extend(c)
+                        if pasted.endswith(end_marker):
+                            pasted = pasted[: -len(end_marker)]
+                            break
+                    return ("paste", pasted.decode("utf-8", errors="ignore"))
+
+                if s.endswith("u"):
+                    body = s[:-1]
+                    parts = body.split(";")
+                    code = parts[0].split(":")[0]
+                    mod = int(parts[1].split(":")[0]) if len(parts) > 1 and parts[1] else 1
+                    if code == "27":
+                        return ("cancel", "")
+                    if code == "13":
+                        return ("newline", "") if mod > 1 else ("submit", "")
+                    if code == "9":
+                        return ("toggle_split", "")
+                    if code == "127":
+                        return ("backspace", "")
+                    # Kitty Ctrl modifier bit is 4 -> encoded modifier is 1 + 4 = 5.
+                    if ((mod - 1) & 4) != 0 and code in KITTY_CTRL_MAP:
+                        return (KITTY_CTRL_MAP[code], "")
+                    return ("noop", "")
+
+                if s == "A":
+                    return ("up", "")
+                if s == "B":
+                    return ("down", "")
+                if s == "C":
+                    return ("right", "")
+                if s == "D":
+                    return ("left", "")
+                if s in ("H", "1~", "7~"):
+                    return ("home", "")
+                if s in ("F", "4~", "8~"):
+                    return ("end", "")
+                if s == "3~":
+                    return ("delete", "")
+                if s in ("13;2~", "13;3~", "13;5~"):
+                    return ("newline", "")
+                return ("noop", "")
+
+            if nxt == b"O":
+                c = read_byte(fd, 0.02)
+                if c == b"H":
+                    return ("home", "")
+                if c == b"F":
+                    return ("end", "")
+                return ("noop", "")
+
+            return ("noop", "")
+
+        ch = read_utf8_char(fd, b)
+        if ch and ord(ch[0]) >= 32:
+            return ("char", ch)
+        return ("noop", "")
+
+    def short_session(session_id: str | None) -> str:
+        if not session_id:
+            return "latest session"
+        return f"session {session_id[:8]}…" if len(session_id) > 12 else f"session {session_id}"
+
+    def render(agent_name: str, session_id: str | None, excerpt: str, split_dir: str, editor: PromptEditor) -> None:
+        size = shutil.get_terminal_size((72, 18))
+        cols = max(36, size.columns)
+        rows = max(10, size.lines)
+        inner = cols - 2
+
+        def box_line(content: str, styled: str | None = None) -> str:
+            pad = max(0, inner - display_width(content))
+            return f"{DIM}│{RESET}{styled if styled is not None else content}{' ' * pad}{DIM}│{RESET}"
+
+        split_badge = f"Split: {split_dir.upper()} [Tab]"
+        left_title = f" Fork {agent_name} ({short_session(session_id)}) "
+        right_title = f" {split_badge} "
+        left_trunc = truncate_display(left_title, max(8, inner - display_width(right_title) - 1))
+        fill_len = max(1, inner - display_width(left_trunc) - display_width(right_title))
+        top_border = (
+            f"{DIM}╭{RESET}{BOLD}{CYAN}{left_trunc}{RESET}"
+            f"{DIM}{'─' * fill_len}{RESET}{BOLD}{YELLOW}{right_title}{RESET}{DIM}╮{RESET}"
+        )
+        divider = f"{DIM}├{'─' * inner}┤{RESET}"
+        bottom_border = f"{DIM}╰{'─' * inner}╯{RESET}"
+
+        content_rows = max(3, rows - 7)
+        wrapped_excerpt = wrap_text(excerpt.strip(), max(1, inner - 4))
+        max_excerpt_rows = max(1, min(len(wrapped_excerpt), max(2, content_rows // 3)))
+        prompt_rows = max(2, content_rows - max_excerpt_rows)
+
+        out_lines: list[str] = [top_border]
+        ex_hdr = " Copied to clipboard:"
+        out_lines.append(box_line(ex_hdr, f"{DIM}{ex_hdr}{RESET}"))
+        shown = wrapped_excerpt[:max_excerpt_rows]
+        remaining = len(wrapped_excerpt) - len(shown)
+        for idx, line in enumerate(shown):
+            if idx == len(shown) - 1 and remaining > 0:
+                suffix = f" (+{remaining} more lines)"
+                trimmed = truncate_display(line, max(1, inner - 4 - len(suffix)))
+                out_lines.append(box_line(f" > {trimmed}{suffix}", f" {DIM}> {trimmed}{YELLOW}{suffix}{RESET}"))
+            else:
+                trimmed = truncate_display(line, max(1, inner - 4))
+                out_lines.append(box_line(f" > {trimmed}", f" {DIM}> {trimmed}{RESET}"))
+
+        out_lines.append(divider)
+        pr_hdr = truncate_display(" Fork prompt (optional — press Enter to fork immediately):", inner)
+        out_lines.append(box_line(pr_hdr, f"{BOLD}{pr_hdr}{RESET}"))
+
+        prompt_width = max(1, inner - 2)
+        vis_lines, cur_row, cur_col = editor.layout_lines(prompt_width)
+        scroll_top = max(0, cur_row - prompt_rows + 1)
+        visible_prompt = vis_lines[scroll_top : scroll_top + prompt_rows]
+        prompt_start_row = len(out_lines) + 1
+
+        for i in range(prompt_rows):
+            if i < len(visible_prompt):
+                line = visible_prompt[i]
+                if not editor.text and i == 0:
+                    ph = truncate_display("Type an instruction or leave empty…", prompt_width)
+                    out_lines.append(box_line(" " + ph, f" {DIM}{ph}{RESET}"))
+                else:
+                    out_lines.append(box_line(" " + line, " " + line))
+            else:
+                out_lines.append(box_line(""))
+
+        out_lines.append(divider)
+        fork_verb = f"Fork {split_dir}"
+        full_footer = f" [Enter] {fork_verb}   [Shift/Alt+Enter] New line   [Tab] Split   [Esc] Copy only"
+        if display_width(full_footer) <= inner:
+            styled_footer = (
+                f" {GREEN}{BOLD}[Enter]{RESET} {fork_verb}   "
+                f"{DIM}[Shift/Alt+Enter] New line   [Tab] Split   {YELLOW}[Esc]{RESET}{DIM} Copy only{RESET}"
+            )
+            out_lines.append(box_line(full_footer, styled_footer))
+        else:
+            short_f = truncate_display(f" [Enter] {fork_verb}  [Tab] Split  [Esc] Copy only", inner)
+            out_lines.append(box_line(short_f, f"{DIM}{short_f}{RESET}"))
+
+        out_lines.append(bottom_border)
+
+        cursor_row = prompt_start_row + (cur_row - scroll_top)
+        cursor_col = 3 + cur_col
+        frame = (
+            CURSOR_HIDE
+            + "\x1b[H"
+            + "\r\n".join(out_lines)
+            + f"\x1b[{cursor_row};{cursor_col}H"
+            + CURSOR_SHOW
+        )
+        sys.stdout.write(frame)
+        sys.stdout.flush()
+
+    def write_result(path: Path, payload: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+
+    req_path = Path(args.request)
+    res_path = Path(args.result)
+    ready_path = Path(args.ready) if args.ready else None
+
+    try:
+        req = json.loads(req_path.read_text(encoding="utf-8"))
+    except Exception:
+        write_result(res_path, {"action": "copy_only"})
+        return 0
+
+    agent_name = str(req.get("agent_name") or req.get("agent") or "Agent")
+    session_id = req.get("session_id")
+    excerpt = str(req.get("excerpt") or "")
+    split_dir = "down" if req.get("default_split") == "down" else "right"
+    editor = PromptEditor()
+    awaiting_paste = bool(args.read_paste and not excerpt)
+
+    def current_excerpt_display() -> str:
+        if excerpt:
+            return excerpt
+        if awaiting_paste:
+            return "Reading clipboard…"
+        return "(no text on clipboard — type your fork prompt below)"
+
+    result: dict = {"action": "copy_only"}
+    fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(fd)
+
+    def on_winch(_signum, _frame):
+        try:
+            sys.stdout.write(CLEAR_SCREEN)
+            render(agent_name, session_id, current_excerpt_display(), split_dir, editor)
+        except Exception:
+            pass
+
+    prev_winch = signal.signal(signal.SIGWINCH, on_winch)
+    try:
+        tty.setraw(fd)
+        sys.stdout.write(ALT_SCREEN_ON + BRACKETED_PASTE_ON + KITTY_KEYS_ON + CLEAR_SCREEN)
+        sys.stdout.flush()
+        render(agent_name, session_id, current_excerpt_display(), split_dir, editor)
+        if ready_path is not None:
+            try:
+                ready_path.parent.mkdir(parents=True, exist_ok=True)
+                ready_path.write_text("ready\n", encoding="utf-8")
+            except Exception:
+                pass
+
+        while True:
+            render(agent_name, session_id, current_excerpt_display(), split_dir, editor)
+            ev, data = read_event(fd, 1.2 if awaiting_paste else None)
+
+            if ev == "timeout":
+                awaiting_paste = False
+                continue
+            if awaiting_paste and ev == "paste":
+                excerpt = data
+                awaiting_paste = False
+                continue
+            if awaiting_paste:
+                awaiting_paste = False
+
+            if ev == "cancel":
+                result = {"action": "copy_only"}
+                break
+            if ev == "submit":
+                result = {
+                    "action": "fork",
+                    "split_dir": split_dir,
+                    "instruction": editor.text.strip(),
+                    "excerpt": excerpt,
+                }
+                break
+            if ev == "toggle_split":
+                split_dir = "down" if split_dir == "right" else "right"
+            elif ev == "newline":
+                editor.insert("\n")
+            elif ev in ("char", "paste"):
+                editor.insert(data)
+            elif ev == "backspace":
+                editor.backspace()
+            elif ev == "delete":
+                editor.delete()
+            elif ev == "del_word":
+                editor.delete_word_back()
+            elif ev == "kill_start":
+                editor.kill_to_line_start()
+            elif ev == "kill_end":
+                editor.kill_to_line_end()
+            elif ev == "left":
+                editor.move_left()
+            elif ev == "right":
+                editor.move_right()
+            elif ev == "up":
+                editor.move_vertical(-1)
+            elif ev == "down":
+                editor.move_vertical(1)
+            elif ev == "home":
+                editor.move_home()
+            elif ev == "end":
+                editor.move_end()
+    except Exception:
+        result = {"action": "copy_only"}
+    finally:
+        signal.signal(signal.SIGWINCH, prev_winch)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        sys.stdout.write(KITTY_KEYS_OFF + BRACKETED_PASTE_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
+        sys.stdout.flush()
+
+    write_result(res_path, result)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="rex-agent-fork",
+        description="Highlight text in Claude Code, Codex, or agy in Rex and press Cmd+C: Esc copies, Enter forks into a right split.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_inst = sub.add_parser("install", help="Install Lua module, Rex init.lua wiring, and detected agent hooks")
+    p_inst.add_argument("--bin-dir", help="Where to place the CLI symlink/binary (default: ~/.local/bin)")
+    p_inst.add_argument("--copy", action="store_true", help="Copy files instead of symlinking")
+    p_inst.add_argument("--all-hooks", action="store_true", help="Install hooks for all 3 CLIs even if not detected")
+    p_inst.add_argument("--codex-hook", action="store_true", help="Also install Codex SessionStart hook")
+    p_inst.add_argument("--no-claude", action="store_true", help="Skip Claude Code SessionStart hook")
+    p_inst.add_argument("--no-agy", action="store_true", help="Skip Antigravity (agy) SessionStart hook")
+    p_inst.add_argument("--no-reload", action="store_true", help="Do not run `rex config reload`")
+    p_inst.set_defaults(func=cmd_install)
+
+    p_un = sub.add_parser("uninstall", help="Remove Rex module, init.lua snippet, hooks, and state directory")
+    p_un.add_argument("--bin-dir", help="Bin directory used during install (default: ~/.local/bin)")
+    p_un.add_argument("--no-reload", action="store_true", help="Do not run `rex config reload`")
+    p_un.set_defaults(func=cmd_uninstall)
+
+    p_st = sub.add_parser("status", help="Show install status, last remote host, and tracked agent panes")
+    p_st.set_defaults(func=cmd_status)
+
+    p_hk = sub.add_parser("hook", help="Internal SessionStart hook invoked by agent CLIs")
+    p_hk.add_argument("agent", choices=("claude", "codex", "agy"))
+    p_hk.set_defaults(func=cmd_hook)
+
+    p_rt = sub.add_parser("route", help="Internal parallel multi-host router invoked by Rex init.lua")
+    p_rt.add_argument("--block-id", required=True)
+    p_rt.add_argument("--client-id", default="")
+    p_rt.add_argument("--delay-ms", type=int, default=0)
+    p_rt.add_argument("--rex-bin", default="")
+    p_rt.add_argument("--probe-timeout", type=float, default=2.0)
+    p_rt.set_defaults(func=cmd_route)
+
+    p_pr = sub.add_parser("prompt", help="Internal floating prompt TUI invoked inside Rex session.new_layer")
+    p_pr.add_argument("--request", required=True)
+    p_pr.add_argument("--result", required=True)
+    p_pr.add_argument("--read-paste", action="store_true")
+    p_pr.add_argument("--ready", default="")
+    p_pr.set_defaults(func=cmd_prompt)
+
+    return p
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
