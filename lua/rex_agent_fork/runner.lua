@@ -133,11 +133,11 @@ if not text or text == "" then
 end
 
 local paste_client = nil
-if not text or text == "" then
+if (not text or text == "") and cfg.prompt_ui == "float" then
   paste_client = fork.resolve_app_client_id(client_id)
 end
 
-local new_block, ferr = fork.prompt_via_float(session_id, block_id, info, adapter, text or "", cfg, {
+local new_block, ferr = fork.prompt_and_fork(session_id, block_id, info, adapter, text or "", cfg, {
   paste_from_client_id = paste_client,
 })
 if ferr and ferr ~= "copy_only" and ferr ~= "already_open" then

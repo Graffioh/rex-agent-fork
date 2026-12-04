@@ -9,22 +9,13 @@ No background daemon, LaunchAgent, or systemd service runs. Everything triggers 
 Highlight text inside a Rex pane running a supported agent CLI and press **`Cmd+C`** (or **`Alt+Shift+F`** anytime from your current clipboard):
 
 1. Rex copies the selection to your clipboard (`pane.copy`).
-2. A **centered floating Rex pane** (`session.new_layer`) pops up over the terminal showing the copied excerpt and a focused multi-line prompt box:
-   ```text
-   ╭─ Fork Claude Code (session 8f3a1c…) ─────── Split: RIGHT [Tab] ─╮
-   │ Copied to clipboard:                                            │
-   │ > Error: connection refused on 127.0.0.1:8080                   │
-   ├─────────────────────────────────────────────────────────────────┤
-   │ Fork prompt (optional — press Enter to fork immediately):       │
-   │ Investigate why port 8080 isn't listening█                      │
-   ├─────────────────────────────────────────────────────────────────┤
-   │ [Enter] Fork right   [Shift/Alt+Enter] New line   [Esc] Copy    │
-   ╰─────────────────────────────────────────────────────────────────╯
-   ```
-   - **`Esc`** (or `Ctrl+C`) -> Closes the floating pane, keeps your clipboard copy, and returns focus to the agent pane.
-   - **`Enter`** -> Natively forks the active agent session into a **new split right pane** with the excerpt (plus your optional instruction).
-   - **`Shift+Enter` / `Alt+Enter` / `Ctrl+J`** -> Inserts a new line in the prompt.
-   - **`Tab`** -> Toggles split direction (`RIGHT` <-> `DOWN`).
+2. A **native Rex command-palette popup** (`rex.ui.pick`, inspired by [rex-annotate](https://github.com/alecharmon/rex-annotate)) opens immediately over the terminal with a preview of the copied excerpt:
+   - **`Esc`** -> Closes the popup and keeps your clipboard copy only.
+   - **`Enter`** (on **Fork right**) -> Natively forks the active agent session into a **new split right pane** with the excerpt.
+   - **Pick a quick prompt** (`Explain this`, `Fix this`, `Investigate root cause`, `Write a test for this`, or `Fork down`) -> Forks with that prompt.
+   - **Type any custom prompt + `Enter`** -> Forks into a split right pane with the excerpt plus your instruction.
+
+Prefer a multi-line floating terminal editor (`session.new_layer`) instead? Set `prompt_ui = "float"` in `~/.config/rex/rex_agent_fork_config.lua`.
 
 Outside agent panes (normal shells, `vim`, logs, etc.), **`Cmd+C` behaves identically to normal copy** — zero popups, and clipboard text is never sent to non-agent remote panes.
 
@@ -80,9 +71,9 @@ When you press `Cmd+C` on a remote pane, your Mac probes `rex hosts` in parallel
 Available in Rex's Command Palette (`Shift+Cmd+P`):
 
 - `Agent Fork: Copy (or Fork in Agent Panes)` (bound to `cmd+c`)
-- `Agent Fork: Open Floating Fork Prompt` (bound to `alt+shift+f`)
+- `Agent Fork: Open Fork Prompt` (bound to `alt+shift+f`)
 - `Agent Fork: Check Whether Pane Runs an Agent CLI`
-- `Agent Fork: Open Floating Fork Prompt with Text`
+- `Agent Fork: Open Fork Prompt with Text`
 
 ## Configuration
 
@@ -90,7 +81,13 @@ Available in Rex's Command Palette (`Shift+Cmd+P`):
 
 ```lua
 return {
-  float_bounds = { 0.18, 0.22, 0.64, 0.46 },
+  prompt_ui = "picker",         -- "picker" (native rex.ui.pick popup) or "float" (multi-line pane)
+  presets = {
+    "Explain this",
+    "Fix this",
+    "Investigate root cause",
+    "Write a test for this",
+  },
   default_split = "right",      -- "right" or "down"
   split_ratio = 0.5,
   prompt_timeout = 60,
@@ -98,6 +95,7 @@ return {
   copy_keys = { "cmd+c" },      -- set to {} or false to disable intercepting Cmd+C
   copy_delay_ms = 120,
   hotkey = "alt+shift+f",       -- set to false to disable
+  float_bounds = { 0.18, 0.22, 0.64, 0.46 },
   agents = {
     claude = true,
     codex = true,

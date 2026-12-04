@@ -182,11 +182,11 @@ function M.setup(opts)
     end,
   }
 
-  -- Manual trigger (default Alt+Shift+F): opens the floating fork prompt from
+  -- Manual trigger (default Alt+Shift+F): opens the fork prompt from
   -- the current clipboard without modifying clipboard selection.
   rex.action{
     name = "agent_fork",
-    title = "Agent Fork: Open Floating Fork Prompt",
+    title = "Agent Fork: Open Fork Prompt",
     run = function(ctx)
       local live_cfg = config.load(opts)
       dispatch_trigger(ctx, live_cfg, 0)
@@ -217,7 +217,7 @@ function M.setup(opts)
   -- once `agent_fork_check` confirms the target pane runs a supported agent CLI.
   rex.action{
     name = "agent_fork_text",
-    title = "Agent Fork: Open Floating Fork Prompt with Text",
+    title = "Agent Fork: Open Fork Prompt with Text",
     run = function(ctx, args)
       args = args or {}
       local live_cfg = config.load(opts)

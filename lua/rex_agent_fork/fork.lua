@@ -313,6 +313,145 @@ end
 
 local float_seq = 0
 
+local function picker_preview(text, max_bytes)
+  local s = adapters.trim((text or ""):gsub("%s+", " "))
+  if s == "" then
+    return ""
+  end
+  local cut, truncated = util.truncate_utf8(s, max_bytes or 44)
+  if truncated then
+    return cut .. "…"
+  end
+  return cut
+end
+
+function M.build_picker_spec(adapter, text, cfg)
+  local default_split = (cfg and cfg.default_split == "down") and "down" or "right"
+  local items = {}
+  local preset_map = {}
+
+  local right_item = {
+    id = "__fork_right__",
+    title = "Fork right",
+    subtitle = "Split right with excerpt",
+  }
+  local down_item = {
+    id = "__fork_down__",
+    title = "Fork down",
+    subtitle = "Split down with excerpt",
+  }
+  if default_split == "down" then
+    table.insert(items, down_item)
+    table.insert(items, right_item)
+  else
+    table.insert(items, right_item)
+    table.insert(items, down_item)
+  end
+
+  if cfg and type(cfg.presets) == "table" then
+    for i, preset in ipairs(cfg.presets) do
+      if type(preset) == "string" then
+        local trimmed = adapters.trim(preset)
+        if trimmed ~= "" then
+          local id = "preset:" .. tostring(i)
+          preset_map[id] = trimmed
+          table.insert(items, {
+            id = id,
+            title = trimmed,
+            subtitle = "Fork " .. default_split .. " with this prompt",
+          })
+        end
+      end
+    end
+  end
+
+  local prev = picker_preview(text, 44)
+  local placeholder
+  if prev ~= "" then
+    placeholder = "“" .. prev .. "” — pick or type a prompt"
+  else
+    placeholder = "Pick an action or type a prompt (Esc cancels)"
+  end
+
+  return {
+    title = "Fork " .. (adapter and adapter.name or "Agent"),
+    placeholder = placeholder,
+    items = items,
+    allow_other = true,
+  }, {
+    default_split = default_split,
+    presets = preset_map,
+  }
+end
+
+function M.resolve_picker_choice(picked, meta, cfg)
+  if picked == nil then
+    return nil
+  end
+  local default_split = (meta and meta.default_split) or (cfg and cfg.default_split) or "right"
+  if type(picked) == "table" then
+    local custom = adapters.trim(tostring(picked.text or ""))
+    return {
+      split_dir = default_split,
+      instruction = (custom ~= "" and custom or nil),
+    }
+  end
+  if picked == "__fork_right__" then
+    return { split_dir = "right", instruction = nil }
+  end
+  if picked == "__fork_down__" then
+    return { split_dir = "down", instruction = nil }
+  end
+  if meta and meta.presets and meta.presets[picked] then
+    return { split_dir = default_split, instruction = meta.presets[picked] }
+  end
+  if type(picked) == "string" then
+    local custom = adapters.trim(picked)
+    return {
+      split_dir = default_split,
+      instruction = (custom ~= "" and custom or nil),
+    }
+  end
+  return nil
+end
+
+-- Native Rex command-palette prompt (`rex.ui.pick`, rex-annotate style).
+function M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
+  if not (rex and rex.ui and type(rex.ui.pick) == "function") then
+    return nil, "picker_unavailable"
+  end
+
+  local timeout = tonumber(cfg.prompt_timeout) or 60
+  local lock_dir = acquire_lock(cfg.state_dir, timeout + 20)
+  if not lock_dir then
+    return nil, "already_open"
+  end
+
+  local ok_run, ret_block, ret_err = pcall(function()
+    local spec, meta = M.build_picker_spec(adapter, text, cfg)
+    local ok_pick, picked = pcall(rex.ui.pick, spec)
+    if not ok_pick then
+      return nil, "picker_error: " .. tostring(picked)
+    end
+    local choice = M.resolve_picker_choice(picked, meta, cfg)
+    if not choice then
+      return nil, "copy_only"
+    end
+    return M.execute_fork(session_id, block_id, text or "", cfg, {
+      info = info,
+      split_dir = choice.split_dir,
+      instruction = choice.instruction,
+    })
+  end)
+
+  release_lock(lock_dir)
+
+  if not ok_run then
+    return nil, tostring(ret_block)
+  end
+  return ret_block, ret_err
+end
+
 -- Open a centered floating Rex pane (`session.new_layer`) with excerpt preview
 -- and a multi-line prompt editor.
 function M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
@@ -480,6 +619,24 @@ function M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts
     return nil, tostring(ret_block)
   end
   return ret_block, ret_err
+end
+
+function M.prompt_and_fork(session_id, block_id, info, adapter, text, cfg, opts)
+  local ui_mode = (cfg and cfg.prompt_ui) or "picker"
+  if ui_mode == "picker" then
+    local new_block, err = M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
+    if new_block ~= nil then
+      return new_block, nil
+    end
+    if err == "copy_only" or err == "already_open" then
+      return nil, err
+    end
+    if err == "picker_unavailable" or (type(err) == "string" and err:find("not_supported", 1, true)) then
+      return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
+    end
+    return nil, err
+  end
+  return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
 end
 
 function M.resolve_app_client_id(explicit_id)

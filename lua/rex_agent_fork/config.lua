@@ -25,7 +25,20 @@ function M.default_state_dir()
 end
 
 M.defaults = {
-  -- Geometry [x, y, w, h] (fractions of window) for the floating prompt pane.
+  -- Prompt UI style:
+  --   "picker" -> native Rex command-palette popup (`rex.ui.pick`, default)
+  --   "float"  -> multi-line floating terminal pane (`session.new_layer`)
+  prompt_ui = "picker",
+
+  -- Quick-prompt presets shown in the native picker (set to {} for Fork right / Fork down only).
+  presets = {
+    "Explain this",
+    "Fix this",
+    "Investigate root cause",
+    "Write a test for this",
+  },
+
+  -- Geometry [x, y, w, h] (fractions of window) when prompt_ui = "float".
   float_bounds = { 0.18, 0.22, 0.64, 0.46 },
 
   -- Default split direction: "right" or "down".

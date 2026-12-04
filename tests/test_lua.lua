@@ -228,4 +228,36 @@ check(local_argv_str:find("runner.lua", 1, true) ~= nil, "local agent pane invok
 
 _G.rex = orig_rex
 
+-- 11. Native Rex picker (`rex.ui.pick`) spec and choice resolution
+local fork_mod = require("rex_agent_fork.fork")
+local cfg_picker = config.load({})
+check(cfg_picker.prompt_ui == "picker", "default prompt_ui is native picker")
+check(type(cfg_picker.presets) == "table" and #cfg_picker.presets >= 1, "default presets populated")
+
+local spec, meta = fork_mod.build_picker_spec(
+  { name = "Claude Code" },
+  "Error:   connection\nrefused on port 8080",
+  cfg_picker
+)
+check(spec.title == "Fork Claude Code", "picker title uses adapter name")
+check(spec.allow_other == true, "picker enables custom typed prompts")
+check(spec.placeholder:find("Error: connection refused", 1, true) ~= nil, "picker placeholder previews excerpt")
+check(spec.items[1].id == "__fork_right__", "default split right puts Fork right first")
+check(spec.items[2].id == "__fork_down__", "second item is Fork down")
+check(spec.items[3].id == "preset:1" and spec.items[3].title == cfg_picker.presets[1], "presets follow split actions")
+
+check(fork_mod.resolve_picker_choice(nil, meta, cfg_picker) == nil, "Esc returns nil (copy_only)")
+local c_right = fork_mod.resolve_picker_choice("__fork_right__", meta, cfg_picker)
+check(c_right.split_dir == "right" and c_right.instruction == nil, "Fork right has nil instruction")
+local c_down = fork_mod.resolve_picker_choice("__fork_down__", meta, cfg_picker)
+check(c_down.split_dir == "down" and c_down.instruction == nil, "Fork down sets split_dir down")
+local c_preset = fork_mod.resolve_picker_choice("preset:1", meta, cfg_picker)
+check(c_preset.split_dir == "right" and c_preset.instruction == cfg_picker.presets[1], "preset resolves instruction")
+local c_custom = fork_mod.resolve_picker_choice({ text = "  check race condition  " }, meta, cfg_picker)
+check(c_custom.split_dir == "right" and c_custom.instruction == "check race condition", "custom typed prompt trimmed")
+
+local cfg_down = config.load({ default_split = "down", presets = {} })
+local spec_down = fork_mod.build_picker_spec({ name = "agy" }, "hi", cfg_down)
+check(#spec_down.items == 2 and spec_down.items[1].id == "__fork_down__", "default_split=down puts Fork down first and presets={} clears presets")
+
 return { ok = true, checks_passed = passed }

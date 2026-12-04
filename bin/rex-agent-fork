@@ -144,7 +144,18 @@ def init_lua_snippet(cli_dst: Path) -> str:
 def default_user_config_lua() -> str:
     return """-- User overrides for rex-agent-fork (loaded by Rex init.lua and runner.lua).
 return {
-  -- Geometry [x, y, w, h] (fractions of window) for the floating prompt pane.
+  -- Prompt UI: "picker" (native Rex command-palette popup, default) or "float" (multi-line floating pane).
+  prompt_ui = "picker",
+
+  -- Quick-prompt presets shown in the native picker (set to {} for Fork right / Fork down only).
+  presets = {
+    "Explain this",
+    "Fix this",
+    "Investigate root cause",
+    "Write a test for this",
+  },
+
+  -- Geometry [x, y, w, h] (fractions of window) when prompt_ui = "float".
   float_bounds = { 0.18, 0.22, 0.64, 0.46 },
 
   -- Default split direction: "right" or "down".
