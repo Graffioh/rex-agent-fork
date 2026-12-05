@@ -241,23 +241,21 @@ local spec, meta = fork_mod.build_picker_spec(
 check(spec.title == "Fork Claude Code", "picker title uses adapter name")
 check(spec.allow_other == true, "picker enables custom typed prompts")
 check(spec.placeholder:find("Error: connection refused", 1, true) ~= nil, "picker placeholder previews excerpt")
-check(spec.items[1] == "Fork right", "default split right puts Fork right first")
-check(spec.items[2] == "Fork down", "second item is Fork down")
-check(spec.items[3] == cfg_picker.presets[1], "presets follow split actions")
+check(spec.items[1] == "Explain this", "first item is first preset")
+check(spec.items[2] == "Review this", "second item is second preset")
+check(#spec.items == 2, "no Fork right / Fork down clutter in items")
 
 check(fork_mod.resolve_picker_choice(nil, meta, cfg_picker) == nil, "Esc returns nil (copy_only)")
-local c_right = fork_mod.resolve_picker_choice("Fork right", meta, cfg_picker)
-check(c_right.split_dir == "right" and c_right.instruction == nil, "Fork right has nil instruction")
-local c_down = fork_mod.resolve_picker_choice("Fork down", meta, cfg_picker)
-check(c_down.split_dir == "down" and c_down.instruction == nil, "Fork down sets split_dir down")
-local c_preset = fork_mod.resolve_picker_choice(cfg_picker.presets[1], meta, cfg_picker)
-check(c_preset.split_dir == "right" and c_preset.instruction == cfg_picker.presets[1], "preset resolves instruction")
+local c_preset = fork_mod.resolve_picker_choice("Explain this", meta, cfg_picker)
+check(c_preset.split_dir == "right" and c_preset.instruction == "Explain this", "preset resolves instruction")
 local c_custom = fork_mod.resolve_picker_choice({ text = "  check race condition  " }, meta, cfg_picker)
 check(c_custom.split_dir == "right" and c_custom.instruction == "check race condition", "custom typed prompt trimmed")
+local c_empty = fork_mod.resolve_picker_choice("", meta, cfg_picker)
+check(c_empty.split_dir == "right" and c_empty.instruction == nil, "empty input forks with excerpt only")
 
 local cfg_down = config.load({ default_split = "down", presets = {} })
-local spec_down = fork_mod.build_picker_spec({ name = "agy" }, "hi", cfg_down)
-check(#spec_down.items == 2 and spec_down.items[1] == "Fork down", "default_split=down puts Fork down first and presets={} clears presets")
+local spec_down, meta_down = fork_mod.build_picker_spec({ name = "agy" }, "hi", cfg_down)
+check(#spec_down.items == 0 and meta_down.default_split == "down", "presets={} clears items and keeps default_split=down")
 
 -- 12. Home-server `agent_fork_pick` distinguishes cancelled vs error vs fork
 local orig_rex2 = _G.rex

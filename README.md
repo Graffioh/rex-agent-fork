@@ -11,8 +11,7 @@ Highlight text inside a Rex pane running a supported agent CLI and press **`Cmd+
 1. Rex copies the selection to your clipboard (`pane.copy`).
 2. A **native Rex command-palette popup** (`rex.ui.pick`, inspired by [rex-annotate](https://github.com/alecharmon/rex-annotate)) opens immediately over the terminal with a preview of the copied excerpt:
    - **`Esc`** -> Closes the popup and keeps your clipboard copy only.
-   - **`Enter`** (on **Fork right**) -> Natively forks the active agent session into a **new split right pane** with the excerpt.
-   - **Pick a quick prompt** (`Explain this`, `Review this`, or `Fork down`) -> Forks with that prompt.
+   - **Pick a quick prompt** (`Explain this`, `Review this`) -> Natively forks the active agent session into a **new split right pane** with the excerpt and that prompt.
    - **Type any custom prompt + `Enter`** -> Forks into a split right pane with the excerpt plus your instruction.
 
 Outside agent panes (normal shells, `vim`, logs, etc.), **`Cmd+C` behaves identically to normal copy** — zero popups, and clipboard text is never sent to non-agent remote panes.

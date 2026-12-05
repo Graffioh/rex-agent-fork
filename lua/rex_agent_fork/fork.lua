@@ -284,14 +284,6 @@ function M.build_picker_spec(adapter, text, cfg)
   local default_split = (cfg and cfg.default_split == "down") and "down" or "right"
   local items = {}
 
-  if default_split == "down" then
-    table.insert(items, "Fork down")
-    table.insert(items, "Fork right")
-  else
-    table.insert(items, "Fork right")
-    table.insert(items, "Fork down")
-  end
-
   if cfg and type(cfg.presets) == "table" then
     for _, preset in ipairs(cfg.presets) do
       if type(preset) == "string" then
@@ -308,7 +300,7 @@ function M.build_picker_spec(adapter, text, cfg)
   if prev ~= "" then
     placeholder = "“" .. prev .. "” — pick or type a prompt"
   else
-    placeholder = "Pick an action or type a prompt (Esc cancels)"
+    placeholder = "Pick or type a prompt (Esc cancels)"
   end
 
   return {
@@ -332,12 +324,6 @@ function M.resolve_picker_choice(picked, meta, cfg)
       split_dir = default_split,
       instruction = (custom ~= "" and custom or nil),
     }
-  end
-  if picked == "Fork right" then
-    return { split_dir = "right", instruction = nil }
-  end
-  if picked == "Fork down" then
-    return { split_dir = "down", instruction = nil }
   end
   if type(picked) == "string" then
     local custom = adapters.trim(picked)

@@ -225,8 +225,16 @@ function M.setup(opts)
       end
       local adapter = adapters.get(args.agent) or { name = args.agent_name or "Agent" }
       local spec, meta = fork.build_picker_spec(adapter, args.text or "", live_cfg)
-      -- Do NOT wrap rex.ui.pick in pcall/xpcall (Lua 5.1 cannot yield across pcall).
-      local picked, pick_err, pick_detail = rex.ui.pick(spec)
+      -- Do NOT wrap rex.ui.pick/input in pcall/xpcall (Lua 5.1 cannot yield across pcall).
+      local picked, pick_err, pick_detail
+      if #spec.items == 0 and type(rex.ui.input) == "function" then
+        picked, pick_err, pick_detail = rex.ui.input({
+          title = spec.title,
+          placeholder = spec.placeholder,
+        })
+      else
+        picked, pick_err, pick_detail = rex.ui.pick(spec)
+      end
       if picked == nil then
         if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" or pick_err == "busy" then
           return { action = "copy_only" }

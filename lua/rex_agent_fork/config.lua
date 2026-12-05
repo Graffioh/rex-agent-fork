@@ -26,7 +26,7 @@ end
 
 M.defaults = {
   -- Quick-prompt presets shown in Rex's native command-palette picker (`rex.ui.pick`).
-  -- Set to {} to show only Fork right / Fork down (you can always type any custom prompt).
+  -- Set to {} to open a plain `rex.ui.input` prompt box with no preset list.
   presets = {
     "Explain this",
     "Review this",
