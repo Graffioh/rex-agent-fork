@@ -268,51 +268,6 @@ function M.execute_fork(session_id, block_id, text, cfg, opts)
   })
 end
 
--- Atomic directory lock (`mkdir` is atomic on POSIX) preventing stacked floating panes.
-local function acquire_lock(state_dir, max_age_s)
-  util.ensure_dir_0700(state_dir)
-  local lock_dir = state_dir .. "/float.lock.d"
-  local ts_file = lock_dir .. "/ts"
-
-  local r = rex.exec({ "mkdir", "-m", "700", lock_dir })
-  if r and r.ok then
-    local f = io.open(ts_file, "w")
-    if f then
-      f:write(tostring(os.time()))
-      f:close()
-    end
-    return lock_dir
-  end
-
-  -- Check whether an existing lock is stale (process crashed).
-  local f = io.open(ts_file, "r")
-  local ts = f and tonumber(f:read("*a")) or 0
-  if f then
-    f:close()
-  end
-  if ts > 0 and (os.time() - ts) > (max_age_s or 90) then
-    rex.exec({ "rm", "-rf", lock_dir })
-    local r2 = rex.exec({ "mkdir", "-m", "700", lock_dir })
-    if r2 and r2.ok then
-      local f2 = io.open(ts_file, "w")
-      if f2 then
-        f2:write(tostring(os.time()))
-        f2:close()
-      end
-      return lock_dir
-    end
-  end
-  return nil
-end
-
-local function release_lock(lock_dir)
-  if lock_dir and rex and rex.exec then
-    rex.exec({ "rm", "-rf", lock_dir })
-  end
-end
-
-local float_seq = 0
-
 local function picker_preview(text, max_bytes)
   local s = adapters.trim((text or ""):gsub("%s+", " "))
   if s == "" then
@@ -394,239 +349,48 @@ function M.resolve_picker_choice(picked, meta, cfg)
   return nil
 end
 
--- Native Rex command-palette prompt (`rex.ui.pick`, rex-annotate style).
-function M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
-  if not (rex and rex.ui and type(rex.ui.pick) == "function") then
-    return nil, "picker_unavailable"
+-- Show the native Rex command-palette modal via `rex do agent_fork_pick`.
+-- (Rex only allows `rex.ui.pick` inside a `rex.action` run block, not a standalone
+-- `rex do` script, so `runner.lua` invokes the server's `agent_fork_pick` action.)
+function M.prompt_via_picker_action(session_id, block_id, info, text, cfg)
+  local rex_bin = util.resolve_rex_bin(cfg)
+  local payload = rex.json.encode({
+    agent = info and info.agent or "",
+    text = text or "",
+  })
+  local timeout_s = (tonumber(cfg and cfg.prompt_timeout) or 300) + 15
+  local r = rex.exec({ rex_bin, "do", "agent_fork_pick", "--args", "-", "--json" }, {
+    stdin = payload,
+    timeout = timeout_s,
+  })
+  if not r or not r.ok or type(r.stdout) ~= "string" or r.stdout == "" then
+    local detail = r and ((r.stderr and r.stderr ~= "" and r.stderr) or r.stdout) or "exec failed"
+    return nil, "agent_fork_pick failed: " .. adapters.trim(tostring(detail))
   end
 
-  local timeout = tonumber(cfg.prompt_timeout) or 60
-  local lock_dir = acquire_lock(cfg.state_dir, timeout + 20)
-  if not lock_dir then
-    return nil, "already_open"
+  local ok_dec, res = pcall(rex.json.decode, r.stdout)
+  if not ok_dec or type(res) ~= "table" then
+    return nil, "agent_fork_pick returned invalid json"
   end
 
-  local ok_run, ret_block, ret_err = pcall(function()
-    local spec, meta = M.build_picker_spec(adapter, text, cfg)
-    local ok_pick, picked, pick_err = pcall(rex.ui.pick, spec)
-    if not ok_pick then
-      return nil, "picker_error: " .. tostring(picked)
-    end
-    if picked == nil then
-      if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" then
-        return nil, "copy_only"
-      end
-      return nil, "picker_error: " .. tostring(pick_err)
-    end
-    local choice = M.resolve_picker_choice(picked, meta, cfg)
-    if not choice then
-      return nil, "copy_only"
-    end
-    return M.execute_fork(session_id, block_id, text or "", cfg, {
-      info = info,
-      split_dir = choice.split_dir,
-      instruction = choice.instruction,
-    })
-  end)
-
-  release_lock(lock_dir)
-
-  if not ok_run then
-    return nil, tostring(ret_block)
+  if res.action == "copy_only" then
+    return nil, "copy_only"
   end
-  return ret_block, ret_err
-end
-
--- Open a centered floating Rex pane (`session.new_layer`) with excerpt preview
--- and a multi-line prompt editor.
-function M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
-  opts = opts or {}
-  local cli_bin = util.resolve_cli_bin(cfg)
-  if not cli_bin then
-    return nil, "cli_bin_missing"
+  if res.action ~= "fork" then
+    return nil, tostring(res.err or res.action or "picker_failed")
   end
 
-  local timeout = tonumber(cfg.prompt_timeout) or 60
-  local lock_dir = acquire_lock(cfg.state_dir, timeout + 20)
-  if not lock_dir then
-    return nil, "already_open"
-  end
+  local instruction = (type(res.instruction) == "string" and res.instruction ~= "") and res.instruction or nil
+  local split_dir = (type(res.split_dir) == "string" and res.split_dir ~= "")
+      and res.split_dir
+    or (cfg and cfg.default_split)
+    or "right"
 
-  local ok_run, ret_block, ret_err = pcall(function()
-    float_seq = float_seq + 1
-    local tmp_dir = cfg.state_dir .. "/tmp"
-    util.ensure_dir_0700(tmp_dir)
-    local nonce = tostring(os.time()) .. "-" .. tostring(float_seq)
-    local req_path = tmp_dir .. "/req-" .. nonce .. ".json"
-    local res_path = tmp_dir .. "/res-" .. nonce .. ".json"
-    local ready_path = tmp_dir .. "/ready-" .. nonce
-
-    local use_client_paste = (not text or text == "")
-      and opts.paste_from_client_id
-      and opts.paste_from_client_id ~= ""
-
-    local ok_w, werr = util.write_json_file(req_path, {
-      agent = info.agent,
-      agent_name = adapter.name,
-      session_id = info.session_id,
-      excerpt = text or "",
-      default_split = cfg.default_split or "right",
-    })
-    if not ok_w then
-      return nil, "failed to write prompt request: " .. tostring(werr)
-    end
-
-    local cmd = {}
-    if cfg.python_bin and util.file_exists(cfg.python_bin) then
-      table.insert(cmd, cfg.python_bin)
-    end
-    table.insert(cmd, cli_bin)
-    table.insert(cmd, "prompt")
-    table.insert(cmd, "--request")
-    table.insert(cmd, req_path)
-    table.insert(cmd, "--result")
-    table.insert(cmd, res_path)
-    if use_client_paste then
-      table.insert(cmd, "--read-paste")
-      table.insert(cmd, "--ready")
-      table.insert(cmd, ready_path)
-    end
-
-    ensure_attached(session_id)
-    local bounds = cfg.float_bounds or { 0.18, 0.22, 0.64, 0.46 }
-    local layer_res, lerr = rex.call("session.new_layer", {
-      session_id = session_id,
-      bounds = bounds,
-      focus = true,
-      layout = {
-        block = {
-          flavor = TERMINAL .. ".shell",
-          label = "Fork " .. adapter.name,
-          options = {
-            shell = "none",
-            command = cmd,
-            exit = {
-              on_completion = true,
-              quick_exit_threshold_ms = 0,
-            },
-          },
-        },
-      },
-    })
-    if not layer_res then
-      os.remove(req_path)
-      return nil, "session.new_layer failed: " .. tostring(lerr)
-    end
-
-    local layer_id = layer_res.layer_id
-    local float_block_id = layer_res.block_ids and layer_res.block_ids[1]
-
-    if use_client_paste and float_block_id then
-      local ready_deadline = os.time() + 2
-      while os.time() <= ready_deadline do
-        if util.file_exists(ready_path) then
-          break
-        end
-        if rex.sleep then
-          rex.sleep(0.03)
-        end
-      end
-      if rex.sleep then
-        rex.sleep(0.06)
-      end
-      pcall(rex.call, "client.perform", {
-        client_id = opts.paste_from_client_id,
-        action = "pane.paste",
-        session_id = session_id,
-        block_id = float_block_id,
-        timeout_ms = 3000,
-      })
-    end
-
-    -- Wait with wall-clock deadline until the TUI writes its result or exits.
-    local deadline = os.time() + math.ceil(timeout)
-    while os.time() <= deadline do
-      if util.file_exists(res_path) then
-        if rex.sleep then
-          rex.sleep(0.05)
-        end
-        break
-      end
-      if float_block_id then
-        local proc_res = rex.call(TERMINAL .. ".process", {
-          session_id = session_id,
-          block_id = float_block_id,
-          args = {},
-        })
-        if not proc_res or proc_res.last_exit ~= nil then
-          break
-        end
-      end
-      if rex.sleep then
-        rex.sleep(0.05)
-      end
-    end
-
-    if layer_id then
-      pcall(rex.call, "session.close_layer", {
-        session_id = session_id,
-        layer_id = layer_id,
-      })
-    end
-
-    local result = util.read_json_file(res_path)
-    os.remove(req_path)
-    os.remove(res_path)
-    os.remove(ready_path)
-
-    if not result or result.action ~= "fork" then
-      pcall(rex.call, "session.focus_block", {
-        session_id = session_id,
-        block_id = block_id,
-      })
-      return nil, "copy_only"
-    end
-
-    local final_excerpt = (type(result.excerpt) == "string" and result.excerpt ~= "")
-      and result.excerpt
-      or (text or "")
-
-    return M.execute_fork(session_id, block_id, final_excerpt, cfg, {
-      info = info,
-      split_dir = result.split_dir or cfg.default_split or "right",
-      instruction = result.instruction,
-    })
-  end)
-
-  release_lock(lock_dir)
-
-  if not ok_run then
-    return nil, tostring(ret_block)
-  end
-  return ret_block, ret_err
-end
-
-function M.prompt_and_fork(session_id, block_id, info, adapter, text, cfg, opts)
-  local ui_mode = (cfg and cfg.prompt_ui) or "picker"
-  if ui_mode == "float" then
-    return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
-  end
-  return M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
-end
-
-function M.resolve_app_client_id(explicit_id)
-  if type(explicit_id) == "string" and explicit_id ~= "" then
-    return explicit_id
-  end
-  local list = rex.call("client.list", {})
-  if list and type(list.clients) == "table" then
-    for _, c in ipairs(list.clients) do
-      if c.info and c.info.kind == "app" and c.connection_state == "connected" then
-        return c.client_id
-      end
-    end
-  end
-  return nil
+  return M.execute_fork(session_id, block_id, text or "", cfg, {
+    info = info,
+    split_dir = split_dir,
+    instruction = instruction,
+  })
 end
 
 return M

@@ -20,20 +20,6 @@ local M = {
 
 local text_seq = 0
 
-local function write_temp_text(state_dir, text)
-  text_seq = text_seq + 1
-  local tmp_dir = state_dir .. "/tmp"
-  util.ensure_dir_0700(tmp_dir)
-  local path = tmp_dir .. "/text-" .. tostring(os.time()) .. "-" .. tostring(text_seq) .. ".txt"
-  local f, err = io.open(path, "w")
-  if not f then
-    return nil, err
-  end
-  f:write(text)
-  f:close()
-  return path
-end
-
 local function write_temp_json(state_dir, tbl)
   text_seq = text_seq + 1
   local tmp_dir = state_dir .. "/tmp"
@@ -181,9 +167,9 @@ function M.setup(opts)
 
   -- Bound to Cmd+C by default:
   --   * Always copies selection to clipboard via `pane.copy`.
-  --   * Outside agent panes, returns immediately with zero subprocesses (local)
+  --   * Outside agent panes, returns immediately with zero subprocesses
   --     and never sends clipboard text to non-agent remote panes.
-  --   * Inside Claude Code, Codex, or agy, opens the floating fork prompt pane.
+  --   * Inside Claude Code, Codex, or agy, opens Rex's native `rex.ui.pick` popup.
   rex.action{
     name = "agent_fork_copy",
     title = "Agent Fork: Copy (or Fork in Agent Panes)",
@@ -225,71 +211,29 @@ function M.setup(opts)
     end,
   }
 
-  -- Remote entrypoint called by `rex-agent-fork route` via stdin (`--args -`)
-  -- once `agent_fork_check` confirms the target pane runs a supported agent CLI.
-  rex.action{
-    name = "agent_fork_text",
-    title = "Agent Fork: Open Fork Prompt with Text",
-    run = function(ctx, args)
-      args = args or {}
-      local live_cfg = config.load(opts)
-      local session_id = args.session_id or ctx.session_id or ""
-      local block_id = args.block_id or ctx.block_id or ""
-      local text = args.text or ""
-      if session_id == "" or block_id == "" then
-        return { ok = false, err = "session_id and block_id are required" }
-      end
-
-      -- Verify agent pane BEFORE writing any clipboard text to disk or spawning runner.
-      local info = fork.inspect_agent(session_id, block_id, live_cfg)
-      if not info then
-        return { ok = false, err = "not_an_agent_pane" }
-      end
-
-      local text_file = nil
-      if type(text) == "string" and text ~= "" then
-        text_file = write_temp_text(live_cfg.state_dir, text)
-      end
-
-      spawn_local_runner(live_cfg, {
-        session_id = session_id,
-        block_id = block_id,
-        client_id = args.client_id or ctx.client_id or "",
-        text_file = text_file or "",
-        delay_ms = 0,
-      })
-      return { ok = true }
-    end,
-  }
-
-  -- Home-server native UI picker (`rex.ui.pick`) called by `rex-agent-fork route`.
-  -- Running the picker on the home server guarantees Rex.app renders it even
-  -- when targeting a remote host, and keeps clipboard text off the wire on Esc.
+  -- Native Rex command-palette picker (`rex.ui.pick`, rex-annotate style).
+  -- Running this on the home server guarantees Rex.app renders it for both local
+  -- and remote panes, and keeps clipboard text off the wire when cancelled with Esc.
   rex.action{
     name = "agent_fork_pick",
     title = "Agent Fork: Show Native Picker",
     run = function(_ctx, args)
       args = args or {}
       local live_cfg = config.load(opts)
-      if (live_cfg.prompt_ui or "picker") ~= "picker" then
-        return { action = "fallback_float" }
-      end
       if not (rex and rex.ui and type(rex.ui.pick) == "function") then
-        return { action = "fallback_float", err = "picker_unavailable" }
+        return { action = "error", err = "picker_unavailable" }
       end
       local adapter = adapters.get(args.agent) or { name = args.agent_name or "Agent" }
       local spec, meta = fork.build_picker_spec(adapter, args.text or "", live_cfg)
-      local ok_pick, picked, pick_err = pcall(rex.ui.pick, spec)
-      if not ok_pick then
-        log_error(live_cfg, "agent_fork_pick threw: " .. tostring(picked))
-        return { action = "error", err = tostring(picked) }
-      end
+      -- Do NOT wrap rex.ui.pick in pcall/xpcall (Lua 5.1 cannot yield across pcall).
+      local picked, pick_err, pick_detail = rex.ui.pick(spec)
       if picked == nil then
-        if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" then
+        if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" or pick_err == "busy" then
           return { action = "copy_only" }
         end
-        log_error(live_cfg, "agent_fork_pick returned err: " .. tostring(pick_err))
-        return { action = "error", err = tostring(pick_err) }
+        local full_err = tostring(pick_err) .. (pick_detail and (": " .. tostring(pick_detail)) or "")
+        log_error(live_cfg, "agent_fork_pick returned err: " .. full_err)
+        return { action = "error", err = full_err }
       end
       local choice = fork.resolve_picker_choice(picked, meta, live_cfg)
       if not choice then

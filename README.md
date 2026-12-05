@@ -15,8 +15,6 @@ Highlight text inside a Rex pane running a supported agent CLI and press **`Cmd+
    - **Pick a quick prompt** (`Explain this`, `Fix this`, `Investigate root cause`, `Write a test for this`, or `Fork down`) -> Forks with that prompt.
    - **Type any custom prompt + `Enter`** -> Forks into a split right pane with the excerpt plus your instruction.
 
-Prefer a multi-line floating terminal editor (`session.new_layer`) instead? Set `prompt_ui = "float"` in `~/.config/rex/rex_agent_fork_config.lua`.
-
 Outside agent panes (normal shells, `vim`, logs, etc.), **`Cmd+C` behaves identically to normal copy** — zero popups, and clipboard text is never sent to non-agent remote panes.
 
 ## Supported Agents
@@ -56,14 +54,14 @@ Rex loads keyboard shortcuts (`init.lua`) from your **home server** (your Mac by
    ~/rex-agent-fork/bin/rex-agent-fork install
    ```
 
-When you press `Cmd+C` on a remote pane, your Mac probes `rex hosts` in parallel (caching the last-matched host for ~80ms hits), confirms the remote pane runs a supported agent CLI via `agent_fork_check` before reading the clipboard, and streams the text over stdin (`--args -`) to open the floating prompt and native fork on that host.
+When you press `Cmd+C` on a remote pane, your Mac confirms the remote pane runs a supported agent CLI via `agent_fork_check` (using `ctx.server` directly with parallel `rex hosts` fallback), opens Rex's native `rex.ui.pick` modal locally on your Mac (so pressing `Esc` never sends your clipboard over the network), and only dispatches `agent_fork_execute` over stdin (`--args -`) once you confirm.
 
 ## Architecture
 
-- **`bin/rex-agent-fork`**: Single CLI handling `install`, `uninstall`, `status`, plus internal subcommands (`prompt` floating TUI, `route` parallel multi-host router, `hook` `SessionStart` recorder).
-- **`lua/rex_agent_fork/init.lua`**: Registers keybindings (`cmd+c`, `alt+shift+f`) and Rex actions (`agent_fork_copy`, `agent_fork`, `agent_fork_check`, `agent_fork_text`). Local agent panes spawn `runner.lua` directly; remote panes invoke `rex-agent-fork route`.
-- **`lua/rex_agent_fork/runner.lua`**: Local detached one-shot runner that reads the clipboard (macOS `pbpaste`, Linux `wl-paste`/`xclip`/`xsel`, or `client.perform("pane.paste")` fallback) and runs the floating prompt.
-- **`lua/rex_agent_fork/fork.lua` & `detect.lua`**: Process detection (`foreground` -> `ancestors` -> `child`), live PID FD session ID lookup, atomic `mkdir` locking, floating layer management, and split launching.
+- **`bin/rex-agent-fork`**: Single CLI handling `install`, `uninstall`, `status`, plus internal subcommands (`route` multi-host router, `hook` `SessionStart` recorder).
+- **`lua/rex_agent_fork/init.lua`**: Registers keybindings (`cmd+c`, `alt+shift+f`) and Rex actions (`agent_fork_copy`, `agent_fork`, `agent_fork_check`, `agent_fork_pick`, `agent_fork_execute`). Local agent panes spawn `runner.lua` directly; remote panes invoke `rex-agent-fork route`.
+- **`lua/rex_agent_fork/runner.lua`**: Local detached one-shot runner that reads the clipboard (macOS `pbpaste`, Linux `wl-paste`/`xclip`/`xsel`), opens `agent_fork_pick`, and launches the split fork.
+- **`lua/rex_agent_fork/fork.lua` & `detect.lua`**: Process detection (`foreground` -> `ancestors` -> `child`), live PID FD session ID lookup, native picker spec/choice helpers, and split launching.
 - **`lua/rex_agent_fork/adapters/`**: Native fork adapters for `claude`, `codex`, and `agy` with C0 control-byte sanitization.
 
 ## Command Palette Actions
@@ -72,8 +70,9 @@ Available in Rex's Command Palette (`Shift+Cmd+P`):
 
 - `Agent Fork: Copy (or Fork in Agent Panes)` (bound to `cmd+c`)
 - `Agent Fork: Open Fork Prompt` (bound to `alt+shift+f`)
+- `Agent Fork: Show Native Picker`
 - `Agent Fork: Check Whether Pane Runs an Agent CLI`
-- `Agent Fork: Open Fork Prompt with Text`
+- `Agent Fork: Fork Pane Directly`
 
 ## Configuration
 
@@ -81,7 +80,6 @@ Available in Rex's Command Palette (`Shift+Cmd+P`):
 
 ```lua
 return {
-  prompt_ui = "picker",         -- "picker" (native rex.ui.pick popup) or "float" (multi-line pane)
   presets = {
     "Explain this",
     "Fix this",
@@ -90,12 +88,11 @@ return {
   },
   default_split = "right",      -- "right" or "down"
   split_ratio = 0.5,
-  prompt_timeout = 60,
+  prompt_timeout = 120,
   agy_fork_mode = "slash_fork", -- "slash_fork" (native /fork) or "context"
   copy_keys = { "cmd+c" },      -- set to {} or false to disable intercepting Cmd+C
   copy_delay_ms = 120,
   hotkey = "alt+shift+f",       -- set to false to disable
-  float_bounds = { 0.18, 0.22, 0.64, 0.46 },
   agents = {
     claude = true,
     codex = true,

@@ -231,7 +231,6 @@ _G.rex = orig_rex
 -- 11. Native Rex picker (`rex.ui.pick`) spec and choice resolution
 local fork_mod = require("rex_agent_fork.fork")
 local cfg_picker = config.load({})
-check(cfg_picker.prompt_ui == "picker", "default prompt_ui is native picker")
 check(type(cfg_picker.presets) == "table" and #cfg_picker.presets >= 1, "default presets populated")
 
 local spec, meta = fork_mod.build_picker_spec(
@@ -284,6 +283,10 @@ check(r_unsup.action == "error", "nil + unsupported returns error (no silent fal
 pick_return_val, pick_return_err = nil, "cancelled"
 local r_esc = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
 check(r_esc.action == "copy_only", "nil + cancelled means user cancelled with Esc")
+
+pick_return_val, pick_return_err = nil, "busy"
+local r_busy = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
+check(r_busy.action == "copy_only", "nil + busy exits quietly without error")
 
 pick_return_val, pick_return_err = { text = "explain this" }, nil
 local r_fork = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })

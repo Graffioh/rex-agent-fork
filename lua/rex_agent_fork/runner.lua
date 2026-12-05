@@ -1,8 +1,9 @@
 -- Local detached one-shot runner invoked asynchronously from `init.lua`.
 --
 -- Running via `rex do runner.lua ...` keeps `Cmd+C` / hotkey handlers
--- non-blocking, allows `pane.copy` to finish before reading the clipboard,
--- and hosts the floating prompt pane + native split fork cleanly.
+-- non-blocking, lets `pane.copy` finish before reading the clipboard,
+-- triggers the native `rex.ui.pick` modal (`agent_fork_pick`), and executes
+-- the native split fork cleanly.
 
 local function script_dir()
   local src = debug.getinfo(1, "S").source
@@ -157,15 +158,8 @@ if not text or text == "" then
   text = read_local_clipboard()
 end
 
-local paste_client = nil
-if (not text or text == "") and cfg.prompt_ui == "float" then
-  paste_client = fork.resolve_app_client_id(client_id)
-end
-
-local new_block, ferr = fork.prompt_and_fork(session_id, block_id, info, adapter, text or "", cfg, {
-  paste_from_client_id = paste_client,
-})
-if ferr and ferr ~= "copy_only" and ferr ~= "already_open" then
+local new_block, ferr = fork.prompt_via_picker_action(session_id, block_id, info, text or "", cfg)
+if ferr and ferr ~= "copy_only" then
   log("fork error (" .. tostring(block_id) .. "): " .. tostring(ferr))
 end
 return { ok = (new_block ~= nil), block_id = new_block, err = ferr }

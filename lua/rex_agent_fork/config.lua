@@ -25,21 +25,14 @@ function M.default_state_dir()
 end
 
 M.defaults = {
-  -- Prompt UI style:
-  --   "picker" -> native Rex command-palette popup (`rex.ui.pick`, default)
-  --   "float"  -> multi-line floating terminal pane (`session.new_layer`)
-  prompt_ui = "picker",
-
-  -- Quick-prompt presets shown in the native picker (set to {} for Fork right / Fork down only).
+  -- Quick-prompt presets shown in Rex's native command-palette picker (`rex.ui.pick`).
+  -- Set to {} to show only Fork right / Fork down (you can always type any custom prompt).
   presets = {
     "Explain this",
     "Fix this",
     "Investigate root cause",
     "Write a test for this",
   },
-
-  -- Geometry [x, y, w, h] (fractions of window) when prompt_ui = "float".
-  float_bounds = { 0.18, 0.22, 0.64, 0.46 },
 
   -- Default split direction: "right" or "down".
   default_split = "right",
@@ -50,8 +43,8 @@ M.defaults = {
   -- Cap excerpt size sent to the forked CLI so arguments stay well below OS limits.
   max_selection_bytes = 32768,
 
-  -- Seconds before an unanswered floating prompt dismisses itself.
-  prompt_timeout = 60,
+  -- Seconds before an unanswered picker dismisses itself.
+  prompt_timeout = 120,
 
   -- Antigravity CLI fork strategy:
   --   "slash_fork" -> native `/fork` inside a right split running `agy --resume <id>` (default)
