@@ -328,38 +328,21 @@ end
 function M.build_picker_spec(adapter, text, cfg)
   local default_split = (cfg and cfg.default_split == "down") and "down" or "right"
   local items = {}
-  local preset_map = {}
 
-  local right_item = {
-    id = "__fork_right__",
-    title = "Fork right",
-    subtitle = "Split right with excerpt",
-  }
-  local down_item = {
-    id = "__fork_down__",
-    title = "Fork down",
-    subtitle = "Split down with excerpt",
-  }
   if default_split == "down" then
-    table.insert(items, down_item)
-    table.insert(items, right_item)
+    table.insert(items, "Fork down")
+    table.insert(items, "Fork right")
   else
-    table.insert(items, right_item)
-    table.insert(items, down_item)
+    table.insert(items, "Fork right")
+    table.insert(items, "Fork down")
   end
 
   if cfg and type(cfg.presets) == "table" then
-    for i, preset in ipairs(cfg.presets) do
+    for _, preset in ipairs(cfg.presets) do
       if type(preset) == "string" then
         local trimmed = adapters.trim(preset)
         if trimmed ~= "" then
-          local id = "preset:" .. tostring(i)
-          preset_map[id] = trimmed
-          table.insert(items, {
-            id = id,
-            title = trimmed,
-            subtitle = "Fork " .. default_split .. " with this prompt",
-          })
+          table.insert(items, trimmed)
         end
       end
     end
@@ -380,7 +363,6 @@ function M.build_picker_spec(adapter, text, cfg)
     allow_other = true,
   }, {
     default_split = default_split,
-    presets = preset_map,
   }
 end
 
@@ -396,14 +378,11 @@ function M.resolve_picker_choice(picked, meta, cfg)
       instruction = (custom ~= "" and custom or nil),
     }
   end
-  if picked == "__fork_right__" then
+  if picked == "Fork right" then
     return { split_dir = "right", instruction = nil }
   end
-  if picked == "__fork_down__" then
+  if picked == "Fork down" then
     return { split_dir = "down", instruction = nil }
-  end
-  if meta and meta.presets and meta.presets[picked] then
-    return { split_dir = default_split, instruction = meta.presets[picked] }
   end
   if type(picked) == "string" then
     local custom = adapters.trim(picked)
@@ -433,7 +412,10 @@ function M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
     if not ok_pick then
       return nil, "picker_error: " .. tostring(picked)
     end
-    if picked == nil and pick_err ~= nil then
+    if picked == nil then
+      if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" then
+        return nil, "copy_only"
+      end
       return nil, "picker_error: " .. tostring(pick_err)
     end
     local choice = M.resolve_picker_choice(picked, meta, cfg)
@@ -626,23 +608,10 @@ end
 
 function M.prompt_and_fork(session_id, block_id, info, adapter, text, cfg, opts)
   local ui_mode = (cfg and cfg.prompt_ui) or "picker"
-  if ui_mode == "picker" then
-    local new_block, err = M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
-    if new_block ~= nil then
-      return new_block, nil
-    end
-    if err == "copy_only" or err == "already_open" then
-      return nil, err
-    end
-    if
-      err == "picker_unavailable"
-      or (type(err) == "string" and (err:find("not_supported", 1, true) or err:find("unsupported", 1, true)))
-    then
-      return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
-    end
-    return nil, err
+  if ui_mode == "float" then
+    return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
   end
-  return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
+  return M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
 end
 
 function M.resolve_app_client_id(explicit_id)

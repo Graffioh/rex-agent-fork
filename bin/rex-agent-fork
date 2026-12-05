@@ -849,6 +849,7 @@ def _prompt_on_home_server(rex_bin: str, agent: str | None, text: str) -> dict |
             check=False,
         )
         if r.returncode != 0 or not r.stdout.strip():
+            _route_log(f"home picker failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}")
             return None
         parsed = json.loads(r.stdout)
         return parsed if isinstance(parsed, dict) else None
@@ -922,44 +923,48 @@ def cmd_route(args: argparse.Namespace) -> int:
 
     text = _read_system_clipboard()
 
-    # Show native `rex.ui.pick` on the home server first (Rex.app only renders
-    # `client_prompt_requested` from its home server, and Esc never sends clipboard
-    # text across the network). Fall back to remote floating pane if configured or unsupported.
+    # Show native `rex.ui.pick` on the home server (keeps clipboard text off the
+    # wire when cancelled with Esc). Only use the floating pane when explicitly
+    # requested via `prompt_ui = "float"`.
     pick_res = _prompt_on_home_server(rex_bin, remote_agent, text)
-    if pick_res is not None:
-        action = pick_res.get("action")
-        if action == "copy_only":
-            return 0
-        if action == "fork":
-            r = subprocess.run(
-                [
-                    rex_bin,
-                    "-S",
-                    host_label,
-                    "--timeout",
-                    "6s",
-                    "do",
-                    "agent_fork_execute",
-                    "--args",
-                    "-",
-                ],
-                input=json.dumps(
-                    {
-                        "session_id": resolved_sid,
-                        "block_id": args.block_id,
-                        "text": text,
-                        "split_dir": pick_res.get("split_dir") or "",
-                        "instruction": pick_res.get("instruction") or "",
-                    }
-                ),
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if r.returncode != 0:
-                _route_log(f"remote '{host_label}' execute failed: {(r.stderr or r.stdout).strip()}")
-            return r.returncode
+    if pick_res is None:
+        return 1
+    action = pick_res.get("action")
+    if action == "copy_only":
+        return 0
+    if action == "fork":
+        r = subprocess.run(
+            [
+                rex_bin,
+                "-S",
+                host_label,
+                "--timeout",
+                "6s",
+                "do",
+                "agent_fork_execute",
+                "--args",
+                "-",
+            ],
+            input=json.dumps(
+                {
+                    "session_id": resolved_sid,
+                    "block_id": args.block_id,
+                    "text": text,
+                    "split_dir": pick_res.get("split_dir") or "",
+                    "instruction": pick_res.get("instruction") or "",
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode != 0:
+            _route_log(f"remote '{host_label}' execute failed: {(r.stderr or r.stdout).strip()}")
+        return r.returncode
+    if action != "fallback_float":
+        _route_log(f"home picker returned {action}: {pick_res.get('err') or ''}")
+        return 1
 
     r = subprocess.run(
         [

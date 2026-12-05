@@ -281,10 +281,15 @@ function M.setup(opts)
       local spec, meta = fork.build_picker_spec(adapter, args.text or "", live_cfg)
       local ok_pick, picked, pick_err = pcall(rex.ui.pick, spec)
       if not ok_pick then
-        return { action = "fallback_float", err = tostring(picked) }
+        log_error(live_cfg, "agent_fork_pick threw: " .. tostring(picked))
+        return { action = "error", err = tostring(picked) }
       end
-      if picked == nil and pick_err ~= nil then
-        return { action = "fallback_float", err = tostring(pick_err) }
+      if picked == nil then
+        if pick_err == nil or pick_err == "cancelled" or pick_err == "timeout" then
+          return { action = "copy_only" }
+        end
+        log_error(live_cfg, "agent_fork_pick returned err: " .. tostring(pick_err))
+        return { action = "error", err = tostring(pick_err) }
       end
       local choice = fork.resolve_picker_choice(picked, meta, live_cfg)
       if not choice then
