@@ -794,11 +794,11 @@ def _remote_is_agent(
     block_id: str,
     *,
     log_errors: bool = True,
-) -> tuple[bool, bool]:
+) -> tuple[bool, bool, str | None]:
     """Confirm the remote pane runs a supported agent CLI BEFORE shipping clipboard text.
 
-    Returns `(rpc_ok, is_agent)` so callers can distinguish a valid host replying
-    `is_agent: false` from an unreachable/unknown host label.
+    Returns `(rpc_ok, is_agent, agent_name)` so callers can distinguish a valid host
+    replying `is_agent: false` from an unreachable/unknown host label.
     """
     try:
         r = subprocess.run(
@@ -825,15 +825,36 @@ def _remote_is_agent(
                 _route_log(
                     f"remote '{host_label}' agent_fork_check failed (rc={r.returncode}): {(r.stderr or r.stdout).strip()}"
                 )
-            return (False, False)
+            return (False, False, None)
         parsed = json.loads(r.stdout)
         if not isinstance(parsed, dict):
-            return (False, False)
-        return (True, bool(parsed.get("is_agent")))
+            return (False, False, None)
+        agent = parsed.get("agent")
+        return (True, bool(parsed.get("is_agent")), agent if isinstance(agent, str) else None)
     except Exception as exc:
         if log_errors:
             _route_log(f"remote '{host_label}' agent_fork_check error: {exc}")
-        return (False, False)
+        return (False, False, None)
+
+
+def _prompt_on_home_server(rex_bin: str, agent: str | None, text: str) -> dict | None:
+    """Open the native `rex.ui.pick` modal on the home server (where Rex.app handles prompts)."""
+    try:
+        r = subprocess.run(
+            [rex_bin, "do", "agent_fork_pick", "--args", "-", "--json"],
+            input=json.dumps({"agent": agent or "", "text": text}),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        parsed = json.loads(r.stdout)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as exc:
+        _route_log(f"home picker error: {exc}")
+        return None
 
 
 def cmd_route(args: argparse.Namespace) -> int:
@@ -849,11 +870,12 @@ def cmd_route(args: argparse.Namespace) -> int:
     host_label: str | None = None
     resolved_sid: str | None = None
     verified_agent = False
+    remote_agent: str | None = None
 
     # Fast path: when Rex.app supplied `ctx.server` + `ctx.session_id`, verify
     # directly against that host first (skips probing every host in `rex hosts`).
     if args.server and args.session_id:
-        rpc_ok, is_agent = _remote_is_agent(
+        rpc_ok, is_agent, agent_name = _remote_is_agent(
             rex_bin, args.server, args.session_id, args.block_id, log_errors=False
         )
         if rpc_ok:
@@ -862,6 +884,7 @@ def cmd_route(args: argparse.Namespace) -> int:
             host_label = args.server
             resolved_sid = args.session_id
             verified_agent = True
+            remote_agent = agent_name
             try:
                 ensure_private_dir(sdir)
                 (sdir / "last_host").write_text(host_label + "\n", encoding="utf-8")
@@ -892,11 +915,52 @@ def cmd_route(args: argparse.Namespace) -> int:
 
     # Privacy gate: never read or transmit local clipboard for non-agent remote panes.
     if not verified_agent:
-        rpc_ok, is_agent = _remote_is_agent(rex_bin, host_label, resolved_sid, args.block_id)
+        rpc_ok, is_agent, agent_name = _remote_is_agent(rex_bin, host_label, resolved_sid, args.block_id)
         if not (rpc_ok and is_agent):
             return 0
+        remote_agent = agent_name
 
     text = _read_system_clipboard()
+
+    # Show native `rex.ui.pick` on the home server first (Rex.app only renders
+    # `client_prompt_requested` from its home server, and Esc never sends clipboard
+    # text across the network). Fall back to remote floating pane if configured or unsupported.
+    pick_res = _prompt_on_home_server(rex_bin, remote_agent, text)
+    if pick_res is not None:
+        action = pick_res.get("action")
+        if action == "copy_only":
+            return 0
+        if action == "fork":
+            r = subprocess.run(
+                [
+                    rex_bin,
+                    "-S",
+                    host_label,
+                    "--timeout",
+                    "6s",
+                    "do",
+                    "agent_fork_execute",
+                    "--args",
+                    "-",
+                ],
+                input=json.dumps(
+                    {
+                        "session_id": resolved_sid,
+                        "block_id": args.block_id,
+                        "text": text,
+                        "split_dir": pick_res.get("split_dir") or "",
+                        "instruction": pick_res.get("instruction") or "",
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if r.returncode != 0:
+                _route_log(f"remote '{host_label}' execute failed: {(r.stderr or r.stdout).strip()}")
+            return r.returncode
+
     r = subprocess.run(
         [
             rex_bin,

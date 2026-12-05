@@ -429,9 +429,12 @@ function M.prompt_via_picker(session_id, block_id, info, adapter, text, cfg)
 
   local ok_run, ret_block, ret_err = pcall(function()
     local spec, meta = M.build_picker_spec(adapter, text, cfg)
-    local ok_pick, picked = pcall(rex.ui.pick, spec)
+    local ok_pick, picked, pick_err = pcall(rex.ui.pick, spec)
     if not ok_pick then
       return nil, "picker_error: " .. tostring(picked)
+    end
+    if picked == nil and pick_err ~= nil then
+      return nil, "picker_error: " .. tostring(pick_err)
     end
     local choice = M.resolve_picker_choice(picked, meta, cfg)
     if not choice then
@@ -631,7 +634,10 @@ function M.prompt_and_fork(session_id, block_id, info, adapter, text, cfg, opts)
     if err == "copy_only" or err == "already_open" then
       return nil, err
     end
-    if err == "picker_unavailable" or (type(err) == "string" and err:find("not_supported", 1, true)) then
+    if
+      err == "picker_unavailable"
+      or (type(err) == "string" and (err:find("not_supported", 1, true) or err:find("unsupported", 1, true)))
+    then
       return M.prompt_via_float(session_id, block_id, info, adapter, text, cfg, opts)
     end
     return nil, err

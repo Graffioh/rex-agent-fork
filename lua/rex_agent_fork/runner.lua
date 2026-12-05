@@ -24,6 +24,7 @@ local fork = require("rex_agent_fork.fork")
 local util = require("rex_agent_fork.util")
 
 local args = rex.args or {}
+local mode = args.mode or "prompt"
 local session_id = args.session_id
 local block_id = args.block_id
 local client_id = args.client_id
@@ -87,7 +88,17 @@ local function read_local_clipboard()
   return nil
 end
 
-local text = read_and_remove(args.text_file) or args.text
+local function read_and_remove_json(path)
+  if not path or path == "" then
+    return nil
+  end
+  local parsed = util.read_json_file(path)
+  os.remove(path)
+  return parsed
+end
+
+local payload = read_and_remove_json(args.payload_file)
+local text = (payload and payload.text) or read_and_remove(args.text_file) or args.text
 
 if not block_id or block_id == "" then
   return { ok = false, err = "block_id is required" }
@@ -126,6 +137,20 @@ end
 local adapter = adapters.get(info.agent)
 if not adapter then
   return { ok = false, err = "unsupported_agent" }
+end
+
+if mode == "execute" then
+  local split_dir = (payload and payload.split_dir ~= "" and payload.split_dir) or cfg.default_split or "right"
+  local instruction = (payload and payload.instruction ~= "" and payload.instruction) or nil
+  local new_block, ferr = fork.execute_fork(session_id, block_id, text or "", cfg, {
+    info = info,
+    split_dir = split_dir,
+    instruction = instruction,
+  })
+  if ferr then
+    log("fork error (" .. tostring(block_id) .. "): " .. tostring(ferr))
+  end
+  return { ok = (new_block ~= nil), block_id = new_block, err = ferr }
 end
 
 if not text or text == "" then

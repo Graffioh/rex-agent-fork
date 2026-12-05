@@ -260,4 +260,35 @@ local cfg_down = config.load({ default_split = "down", presets = {} })
 local spec_down = fork_mod.build_picker_spec({ name = "agy" }, "hi", cfg_down)
 check(#spec_down.items == 2 and spec_down.items[1].id == "__fork_down__", "default_split=down puts Fork down first and presets={} clears presets")
 
+-- 12. Home-server `agent_fork_pick` distinguishes Esc vs `nil, "unsupported"` vs fork
+local orig_rex2 = _G.rex
+local pick_actions = {}
+local pick_return_val, pick_return_err = nil, nil
+_G.rex = {
+  action = function(s)
+    pick_actions[s.name] = s
+  end,
+  bind = function() end,
+  ui = {
+    pick = function()
+      return pick_return_val, pick_return_err
+    end,
+  },
+}
+init_mod.setup({ cli_bin = repo_root .. "/bin/rex-agent-fork" })
+
+pick_return_val, pick_return_err = nil, "unsupported"
+local r_unsup = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
+check(r_unsup.action == "fallback_float", "nil + unsupported falls back to float")
+
+pick_return_val, pick_return_err = nil, nil
+local r_esc = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
+check(r_esc.action == "copy_only", "nil + nil means user cancelled with Esc")
+
+pick_return_val, pick_return_err = { text = "explain this" }, nil
+local r_fork = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
+check(r_fork.action == "fork" and r_fork.split_dir == "right" and r_fork.instruction == "explain this", "custom prompt returns fork payload")
+
+_G.rex = orig_rex2
+
 return { ok = true, checks_passed = passed }

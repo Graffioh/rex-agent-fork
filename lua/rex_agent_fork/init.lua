@@ -34,6 +34,18 @@ local function write_temp_text(state_dir, text)
   return path
 end
 
+local function write_temp_json(state_dir, tbl)
+  text_seq = text_seq + 1
+  local tmp_dir = state_dir .. "/tmp"
+  util.ensure_dir_0700(tmp_dir)
+  local path = tmp_dir .. "/exec-" .. tostring(os.time()) .. "-" .. tostring(text_seq) .. ".json"
+  local ok, err = util.write_json_file(path, tbl)
+  if not ok then
+    return nil, err
+  end
+  return path
+end
+
 local function log_error(cfg, msg)
   local sdir = cfg and cfg.state_dir
   if not sdir or sdir == "" then
@@ -244,6 +256,81 @@ function M.setup(opts)
         block_id = block_id,
         client_id = args.client_id or ctx.client_id or "",
         text_file = text_file or "",
+        delay_ms = 0,
+      })
+      return { ok = true }
+    end,
+  }
+
+  -- Home-server native UI picker (`rex.ui.pick`) called by `rex-agent-fork route`.
+  -- Running the picker on the home server guarantees Rex.app renders it even
+  -- when targeting a remote host, and keeps clipboard text off the wire on Esc.
+  rex.action{
+    name = "agent_fork_pick",
+    title = "Agent Fork: Show Native Picker",
+    run = function(_ctx, args)
+      args = args or {}
+      local live_cfg = config.load(opts)
+      if (live_cfg.prompt_ui or "picker") ~= "picker" then
+        return { action = "fallback_float" }
+      end
+      if not (rex and rex.ui and type(rex.ui.pick) == "function") then
+        return { action = "fallback_float", err = "picker_unavailable" }
+      end
+      local adapter = adapters.get(args.agent) or { name = args.agent_name or "Agent" }
+      local spec, meta = fork.build_picker_spec(adapter, args.text or "", live_cfg)
+      local ok_pick, picked, pick_err = pcall(rex.ui.pick, spec)
+      if not ok_pick then
+        return { action = "fallback_float", err = tostring(picked) }
+      end
+      if picked == nil and pick_err ~= nil then
+        return { action = "fallback_float", err = tostring(pick_err) }
+      end
+      local choice = fork.resolve_picker_choice(picked, meta, live_cfg)
+      if not choice then
+        return { action = "copy_only" }
+      end
+      return {
+        action = "fork",
+        split_dir = choice.split_dir,
+        instruction = choice.instruction or "",
+      }
+    end,
+  }
+
+  -- Remote direct-fork entrypoint called by `rex-agent-fork route` after the
+  -- user confirms in the home server's native `rex.ui.pick` modal.
+  rex.action{
+    name = "agent_fork_execute",
+    title = "Agent Fork: Fork Pane Directly",
+    run = function(ctx, args)
+      args = args or {}
+      local live_cfg = config.load(opts)
+      local session_id = args.session_id or ctx.session_id or ""
+      local block_id = args.block_id or ctx.block_id or ""
+      if session_id == "" or block_id == "" then
+        return { ok = false, err = "session_id and block_id are required" }
+      end
+
+      local info = fork.inspect_agent(session_id, block_id, live_cfg)
+      if not info then
+        return { ok = false, err = "not_an_agent_pane" }
+      end
+
+      local payload_file, perr = write_temp_json(live_cfg.state_dir, {
+        text = type(args.text) == "string" and args.text or "",
+        split_dir = type(args.split_dir) == "string" and args.split_dir or "",
+        instruction = type(args.instruction) == "string" and args.instruction or "",
+      })
+      if not payload_file then
+        return { ok = false, err = "failed to write payload: " .. tostring(perr) }
+      end
+
+      spawn_local_runner(live_cfg, {
+        mode = "execute",
+        session_id = session_id,
+        block_id = block_id,
+        payload_file = payload_file,
         delay_ms = 0,
       })
       return { ok = true }
