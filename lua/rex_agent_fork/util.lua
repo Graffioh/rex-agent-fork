@@ -72,20 +72,57 @@ function M.resolve_rex_bin(cfg)
   return "rex"
 end
 
-function M.resolve_cli_bin(cfg)
-  if cfg and M.file_exists(cfg.cli_bin) then
-    return cfg.cli_bin
+function M.shell_quote(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- Pretty-print a JSON value using rex.json.encode for spec-compliant scalar escaping.
+local function encode_pretty(val, indent)
+  local t = type(val)
+  if t ~= "table" then
+    return rex.json.encode(val)
   end
-  local home = M.home_dir()
-  local installed = home .. "/.local/bin/rex-agent-fork"
-  if M.file_exists(installed) then
-    return installed
+  local is_arr = true
+  local max_i = 0
+  local count = 0
+  for k in pairs(val) do
+    count = count + 1
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+      is_arr = false
+      break
+    end
+    if k > max_i then
+      max_i = k
+    end
   end
-  local repo_bin = M.module_dir():gsub("[/\\]lua[/\\]rex_agent_fork$", "") .. "/bin/rex-agent-fork"
-  if M.file_exists(repo_bin) then
-    return repo_bin
+  if count == 0 then
+    return "{}"
   end
-  return nil
+  if is_arr and max_i == count then
+    local parts = {}
+    local pad = string.rep("  ", indent + 1)
+    local close_pad = string.rep("  ", indent)
+    for i = 1, count do
+      parts[i] = pad .. encode_pretty(val[i], indent + 1)
+    end
+    return "[\n" .. table.concat(parts, ",\n") .. "\n" .. close_pad .. "]"
+  end
+  local keys = {}
+  for k in pairs(val) do
+    table.insert(keys, tostring(k))
+  end
+  table.sort(keys)
+  local parts = {}
+  local pad = string.rep("  ", indent + 1)
+  local close_pad = string.rep("  ", indent)
+  for _, k in ipairs(keys) do
+    table.insert(parts, pad .. rex.json.encode(k) .. ": " .. encode_pretty(val[k], indent + 1))
+  end
+  return "{\n" .. table.concat(parts, ",\n") .. "\n" .. close_pad .. "}"
+end
+
+function M.encode_pretty_json(val)
+  return encode_pretty(val, 0) .. "\n"
 end
 
 -- Truncate a UTF-8 string cleanly without splitting or leaving a dangling lead byte.

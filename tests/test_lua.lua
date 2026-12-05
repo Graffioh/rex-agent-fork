@@ -1,5 +1,5 @@
--- Hermetic Lua unit tests executed directly inside Rex's Lua 5.1 runtime:
---   REX_AGENT_FORK_CONFIG=/nonexistent rex do tests/test_lua.lua
+-- Hermetic pure-Lua test suite executed directly inside Rex's Lua 5.1 runtime:
+--   REX_AGENT_FORK_CONFIG=/nonexistent rex do tests/test_lua.lua --json
 
 local function script_dir()
   local src = debug.getinfo(1, "S").source
@@ -15,6 +15,7 @@ package.path = repo_root .. "/lua/?.lua;" .. repo_root .. "/lua/?/init.lua;" .. 
 local adapters = require("rex_agent_fork.adapters")
 local config = require("rex_agent_fork.config")
 local detect = require("rex_agent_fork.detect")
+local fork_mod = require("rex_agent_fork.fork")
 local util = require("rex_agent_fork.util")
 
 local passed = 0
@@ -23,6 +24,15 @@ local function check(cond, msg)
     error("ASSERT FAILED: " .. tostring(msg), 2)
   end
   passed = passed + 1
+end
+
+local function has_arg(argv, expected)
+  for _, v in ipairs(argv or {}) do
+    if v == expected then
+      return true
+    end
+  end
+  return false
 end
 
 -- 1. Agent detection: foreground agy
@@ -125,7 +135,7 @@ check(agy_default.post_launch.writes[1].abort_on_timeout == true, "agy aborts pa
 check(agy_default.post_launch.writes[2].data:find("\27[200~", 1, true) == 1, "agy prompt uses bracketed paste")
 
 -- 7. UTF-8 truncation never leaves a dangling lead byte
-local trunc, did_cut = util.truncate_utf8("a\195\169", 2) -- "aé" (3 bytes: 'a' + 0xC3 0xA9)
+local trunc, did_cut = util.truncate_utf8("a\195\169", 2)
 check(did_cut == true and trunc == "a", "truncate_utf8 drops incomplete multi-byte char")
 local full, did_cut2 = util.truncate_utf8("a\195\169", 3)
 check(did_cut2 == false and full == "a\195\169", "truncate_utf8 keeps intact string")
@@ -148,14 +158,10 @@ check(
 -- 9. Config deep_merge replaces arrays and empty tables instead of keeping defaults
 local cfg_empty = config.load({ copy_keys = {} })
 check(type(cfg_empty.copy_keys) == "table" and #cfg_empty.copy_keys == 0, "copy_keys = {} clears default cmd+c")
-
 local cfg_custom = config.load({ copy_keys = { "ctrl+shift+c" } })
 check(#cfg_custom.copy_keys == 1 and cfg_custom.copy_keys[1] == "ctrl+shift+c", "copy_keys array replaces default")
 
-local cli_bin = util.resolve_cli_bin(config.defaults)
-check(cli_bin ~= nil and cli_bin:find("rex-agent-fork", 1, true) ~= nil, "resolves unified rex-agent-fork CLI")
-
--- 10. Remote vs local trigger routing (`ctx.server` must route to remote router, not local runner.lua)
+-- 10. Remote vs local trigger routing (100% pure Lua via runner.lua)
 local orig_rex = _G.rex
 local registered_actions = {}
 local spawned_argvs = {}
@@ -187,23 +193,21 @@ _G.rex = {
 }
 
 local init_mod = require("rex_agent_fork")
-init_mod.setup({ cli_bin = repo_root .. "/bin/rex-agent-fork" })
+init_mod.setup({})
 
--- 10a. Remote agent pane (`ctx.server` set): must spawn `route --server remote-box`, NOT `runner.lua`
+-- 10a. Remote agent pane (`ctx.server` set): spawns `runner.lua mode=remote server=remote-box`
 mock_proc = { foreground = { name = "agy", invoked_path = "/usr/bin/agy", cwd = "/work", pid = 42 } }
 registered_actions.agent_fork_copy.run({
   server = "remote-box",
   session_id = "session:remote-1",
   block_id = "block:remote-1",
-  client_id = "client:mac",
 })
 check(queued_client[#queued_client] == "pane.copy", "agent_fork_copy queues pane.copy")
-check(#spawned_argvs == 1, "remote agent pane spawns 1 router subprocess")
-local remote_argv_str = table.concat(spawned_argvs[1], " ")
-check(remote_argv_str:find("route", 1, true) ~= nil, "remote agent pane invokes route")
-check(remote_argv_str:find("--server remote-box", 1, true) ~= nil, "remote agent pane passes --server")
-check(remote_argv_str:find("--session-id session:remote-1", 1, true) ~= nil, "remote agent pane passes --session-id")
-check(remote_argv_str:find("runner.lua", 1, true) == nil, "remote agent pane must NOT invoke local runner.lua")
+check(#spawned_argvs == 1, "remote agent pane spawns 1 runner subprocess")
+check(has_arg(spawned_argvs[1], "mode=remote"), "remote agent pane uses mode=remote")
+check(has_arg(spawned_argvs[1], "server=remote-box"), "remote agent pane passes server=remote-box")
+check(has_arg(spawned_argvs[1], "session_id=session:remote-1"), "remote agent pane passes session_id")
+check(has_arg(spawned_argvs[1], "agent=agy"), "remote agent pane passes detected agent")
 
 -- 10b. Remote non-agent pane (`ctx.server` set, plain shell): zero subprocesses
 spawned_argvs = {}
@@ -215,7 +219,7 @@ registered_actions.agent_fork_copy.run({
 })
 check(#spawned_argvs == 0, "remote non-agent pane spawns zero subprocesses")
 
--- 10c. Local agent pane (`ctx.server` nil): invokes local `runner.lua`
+-- 10c. Local agent pane (`ctx.server` nil): invokes `runner.lua mode=prompt`
 spawned_argvs = {}
 mock_proc = { foreground = { name = "claude", invoked_path = "/usr/bin/claude", cwd = "/work", pid = 44 } }
 registered_actions.agent_fork_copy.run({
@@ -223,15 +227,13 @@ registered_actions.agent_fork_copy.run({
   block_id = "block:local-1",
 })
 check(#spawned_argvs == 1, "local agent pane spawns 1 local runner subprocess")
-local local_argv_str = table.concat(spawned_argvs[1], " ")
-check(local_argv_str:find("runner.lua", 1, true) ~= nil, "local agent pane invokes runner.lua")
+check(has_arg(spawned_argvs[1], "mode=prompt"), "local agent pane uses mode=prompt")
 
 _G.rex = orig_rex
 
--- 11. Native Rex picker (`rex.ui.pick`) spec and choice resolution
-local fork_mod = require("rex_agent_fork.fork")
+-- 11. Native Rex picker (`rex.ui.pick` / `rex.ui.input`) spec and choice resolution
 local cfg_picker = config.load({})
-check(type(cfg_picker.presets) == "table" and #cfg_picker.presets >= 1, "default presets populated")
+check(type(cfg_picker.presets) == "table" and #cfg_picker.presets == 2, "default presets has 2 items")
 
 local spec, meta = fork_mod.build_picker_spec(
   { name = "Claude Code" },
@@ -241,9 +243,9 @@ local spec, meta = fork_mod.build_picker_spec(
 check(spec.title == "Fork Claude Code", "picker title uses adapter name")
 check(spec.allow_other == true, "picker enables custom typed prompts")
 check(spec.placeholder:find("Error: connection refused", 1, true) ~= nil, "picker placeholder previews excerpt")
-check(spec.items[1] == "Explain this", "first item is first preset")
-check(spec.items[2] == "Review this", "second item is second preset")
-check(#spec.items == 2, "no Fork right / Fork down clutter in items")
+check(spec.items[1] == "Explain this", "first item is Explain this")
+check(spec.items[2] == "Review this", "second item is Review this")
+check(#spec.items == 2, "only presets in picker items")
 
 check(fork_mod.resolve_picker_choice(nil, meta, cfg_picker) == nil, "Esc returns nil (copy_only)")
 local c_preset = fork_mod.resolve_picker_choice("Explain this", meta, cfg_picker)
@@ -257,10 +259,11 @@ local cfg_down = config.load({ default_split = "down", presets = {} })
 local spec_down, meta_down = fork_mod.build_picker_spec({ name = "agy" }, "hi", cfg_down)
 check(#spec_down.items == 0 and meta_down.default_split == "down", "presets={} clears items and keeps default_split=down")
 
--- 12. Home-server `agent_fork_pick` distinguishes cancelled vs error vs fork
+-- 12. Home-server `agent_fork_pick` handles cancelled, busy, unsupported, fork, and empty-presets input
 local orig_rex2 = _G.rex
 local pick_actions = {}
 local pick_return_val, pick_return_err = nil, nil
+local input_called = false
 _G.rex = {
   action = function(s)
     pick_actions[s.name] = s
@@ -270,13 +273,17 @@ _G.rex = {
     pick = function()
       return pick_return_val, pick_return_err
     end,
+    input = function()
+      input_called = true
+      return "custom input", nil
+    end,
   },
 }
-init_mod.setup({ cli_bin = repo_root .. "/bin/rex-agent-fork" })
+init_mod.setup({})
 
 pick_return_val, pick_return_err = nil, "unsupported"
 local r_unsup = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
-check(r_unsup.action == "error", "nil + unsupported returns error (no silent fallback)")
+check(r_unsup.action == "error", "nil + unsupported returns error")
 
 pick_return_val, pick_return_err = nil, "cancelled"
 local r_esc = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
@@ -284,12 +291,126 @@ check(r_esc.action == "copy_only", "nil + cancelled means user cancelled with Es
 
 pick_return_val, pick_return_err = nil, "busy"
 local r_busy = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
-check(r_busy.action == "copy_only", "nil + busy exits quietly without error")
+check(r_busy.action == "copy_only", "nil + busy exits quietly")
 
 pick_return_val, pick_return_err = { text = "explain this" }, nil
 local r_fork = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
 check(r_fork.action == "fork" and r_fork.split_dir == "right" and r_fork.instruction == "explain this", "custom prompt returns fork payload")
 
+init_mod.setup({ presets = {} })
+local r_input = pick_actions.agent_fork_pick.run({}, { agent = "agy", text = "hi" })
+check(input_called and r_input.action == "fork" and r_input.instruction == "custom input", "empty presets uses rex.ui.input")
+
 _G.rex = orig_rex2
+
+-- 13. Pure-Lua hook.lua end-to-end test in an isolated temp dir
+local rex_bin = util.resolve_rex_bin({})
+local tmp_root = "/tmp/rex-agent-fork-test-" .. tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
+rex.exec({ "mkdir", "-p", tmp_root .. "/state", tmp_root .. "/home/.claude", tmp_root .. "/home/.gemini/config" })
+
+local hook_lua = repo_root .. "/lua/rex_agent_fork/hook.lua"
+local r_noop = rex.exec({
+  "env",
+  "-u",
+  "REX_BLOCK",
+  "REX_AGENT_FORK_STATE_DIR=" .. tmp_root .. "/state",
+  rex_bin,
+  "do",
+  hook_lua,
+  "agent=claude",
+}, { stdin = '{"session_id":"should-not-write"}' })
+check(r_noop and r_noop.ok, "hook.lua exits 0 outside Rex")
+check(not util.file_exists(tmp_root .. "/state/blocks"), "hook.lua writes nothing outside Rex")
+
+local r_cl = rex.exec({
+  "env",
+  "REX_BLOCK=block:test-1",
+  "REX_AGENT_FORK_STATE_DIR=" .. tmp_root .. "/state",
+  rex_bin,
+  "do",
+  hook_lua,
+  "agent=claude",
+}, { stdin = '{"session_id":"cl-sess-1","cwd":"/tmp/proj","transcript_path":"/tmp/cl.jsonl"}' })
+check(r_cl and r_cl.ok, "hook.lua records claude session")
+
+local r_ag = rex.exec({
+  "env",
+  "REX_BLOCK=block:test-1",
+  "REX_AGENT_FORK_STATE_DIR=" .. tmp_root .. "/state",
+  rex_bin,
+  "do",
+  hook_lua,
+  "agent=agy",
+}, { stdin = '{"conversationId":"ag-conv-1","workspacePaths":["/tmp/proj"]}' })
+check(r_ag and r_ag.ok, "hook.lua records agy session separately in same block")
+
+local rec_cl = detect.read_block_session(tmp_root .. "/state", "block:test-1", "claude")
+local rec_ag = detect.read_block_session(tmp_root .. "/state", "block:test-1", "agy")
+check(rec_cl and rec_cl.session_id == "cl-sess-1" and rec_cl.transcript_path == "/tmp/cl.jsonl", "claude hook metadata readable")
+check(rec_ag and rec_ag.session_id == "ag-conv-1" and rec_ag.cwd == "/tmp/proj", "agy hook metadata readable")
+
+-- 14. Pure-Lua install.lua end-to-end test (install, symlink preservation, idempotency, corrupt guard, uninstall)
+local dotfiles = tmp_root .. "/dotfiles"
+rex.exec({ "mkdir", "-p", dotfiles })
+local real_settings = dotfiles .. "/settings.json"
+util.write_json_file(real_settings, { model = "opus" })
+rex.exec({ "ln", "-s", real_settings, tmp_root .. "/home/.claude/settings.json" })
+
+local install_lua = repo_root .. "/lua/rex_agent_fork/install.lua"
+local r_inst = rex.exec({
+  "env",
+  "HOME=" .. tmp_root .. "/home",
+  "XDG_CONFIG_HOME=" .. tmp_root .. "/home/.config",
+  "XDG_STATE_HOME=" .. tmp_root .. "/home/.local/state",
+  rex_bin,
+  "do",
+  install_lua,
+  "all_hooks=true",
+  "no_reload=true",
+})
+check(r_inst and r_inst.ok, "install.lua succeeds in temp HOME")
+check(util.file_exists(tmp_root .. "/home/.config/rex/init.lua"), "install.lua creates init.lua")
+check(util.file_exists(tmp_root .. "/home/.config/rex/rex_agent_fork_config.lua"), "install.lua creates user config")
+local r_sym = rex.exec({ "test", "-L", tmp_root .. "/home/.claude/settings.json" })
+check(r_sym and r_sym.ok, "install.lua preserves settings.json symlink")
+local settings_after = util.read_json_file(real_settings)
+check(settings_after and settings_after.model == "opus" and settings_after.hooks and settings_after.hooks.SessionStart, "install.lua adds claude hook without losing existing keys")
+
+-- Corrupt init.lua guard
+local f_bad = io.open(tmp_root .. "/home/.config/rex/init.lua", "w")
+f_bad:write("-- >>> rex-agent-fork >>>\n-- truncated\n")
+f_bad:close()
+local r_bad = rex.exec({
+  "env",
+  "HOME=" .. tmp_root .. "/home",
+  "XDG_CONFIG_HOME=" .. tmp_root .. "/home/.config",
+  "XDG_STATE_HOME=" .. tmp_root .. "/home/.local/state",
+  rex_bin,
+  "do",
+  install_lua,
+  "no_reload=true",
+})
+check(not (r_bad and r_bad.ok), "install.lua refuses corrupt init.lua without end marker")
+
+-- Restore valid init.lua and test uninstall
+local f_ok = io.open(tmp_root .. "/home/.config/rex/init.lua", "w")
+f_ok:write("-- custom\n-- >>> rex-agent-fork >>>\nrequire('rex_agent_fork').setup()\n-- <<< rex-agent-fork <<<\n")
+f_ok:close()
+local r_un = rex.exec({
+  "env",
+  "HOME=" .. tmp_root .. "/home",
+  "XDG_CONFIG_HOME=" .. tmp_root .. "/home/.config",
+  "XDG_STATE_HOME=" .. tmp_root .. "/home/.local/state",
+  rex_bin,
+  "do",
+  install_lua,
+  "action=uninstall",
+  "no_reload=true",
+})
+check(r_un and r_un.ok, "install.lua uninstall succeeds")
+local settings_un = util.read_json_file(real_settings)
+check(settings_un and settings_un.model == "opus" and settings_un.hooks == nil, "uninstall removes claude hook cleanly")
+
+rex.exec({ "rm", "-rf", tmp_root })
 
 return { ok = true, checks_passed = passed }

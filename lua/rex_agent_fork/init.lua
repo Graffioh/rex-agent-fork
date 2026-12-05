@@ -1,8 +1,8 @@
--- Rex init.lua entrypoint for rex-agent-fork (zero-daemon, on-demand architecture).
+-- Rex init.lua entrypoint for rex-agent-fork (100% pure Lua, zero-daemon).
 --
--- Installed automatically by `rex-agent-fork install`:
+-- Installed automatically by `rex do lua/rex_agent_fork/install.lua`:
 --   package.path = "/path/to/rex/lua/?.lua;/path/to/rex/lua/?/init.lua;" .. package.path
---   require("rex_agent_fork").setup({ cli_bin = "/path/to/rex-agent-fork" })
+--   require("rex_agent_fork").setup()
 
 local adapters = require("rex_agent_fork.adapters")
 local config = require("rex_agent_fork.config")
@@ -18,13 +18,13 @@ local M = {
   util = util,
 }
 
-local text_seq = 0
+local payload_seq = 0
 
 local function write_temp_json(state_dir, tbl)
-  text_seq = text_seq + 1
+  payload_seq = payload_seq + 1
   local tmp_dir = state_dir .. "/tmp"
   util.ensure_dir_0700(tmp_dir)
-  local path = tmp_dir .. "/exec-" .. tostring(os.time()) .. "-" .. tostring(text_seq) .. ".json"
+  local path = tmp_dir .. "/exec-" .. tostring(os.time()) .. "-" .. tostring(payload_seq) .. ".json"
   local ok, err = util.write_json_file(path, tbl)
   if not ok then
     return nil, err
@@ -45,19 +45,13 @@ local function log_error(cfg, msg)
   end
 end
 
-local function spawn_local_runner(cfg, params)
+local function spawn_runner(cfg, params)
   local runner = util.module_dir() .. "/runner.lua"
   local argv = {
     util.resolve_rex_bin(cfg),
     "do",
     runner,
   }
-  if cfg.cli_bin and cfg.cli_bin ~= "" then
-    params.cli_bin = cfg.cli_bin
-  end
-  if cfg.python_bin and cfg.python_bin ~= "" then
-    params.python_bin = cfg.python_bin
-  end
   for k, v in pairs(params) do
     if v ~= nil and v ~= "" then
       table.insert(argv, tostring(k) .. "=" .. tostring(v))
@@ -65,41 +59,7 @@ local function spawn_local_runner(cfg, params)
   end
   local h, err = rex.exec.start(argv, { detach = true })
   if not h then
-    log_error(cfg, "spawn_local_runner failed: " .. tostring(err))
-  end
-end
-
-local function spawn_remote_router(cfg, params)
-  local cli_bin = util.resolve_cli_bin(cfg)
-  if not cli_bin then
-    log_error(cfg, "spawn_remote_router: cli_bin not found")
-    return
-  end
-  local argv = {}
-  if cfg.python_bin and util.file_exists(cfg.python_bin) then
-    table.insert(argv, cfg.python_bin)
-  end
-  table.insert(argv, cli_bin)
-  table.insert(argv, "route")
-  table.insert(argv, "--block-id")
-  table.insert(argv, tostring(params.block_id or ""))
-  if params.server and params.server ~= "" then
-    table.insert(argv, "--server")
-    table.insert(argv, tostring(params.server))
-  end
-  if params.session_id and params.session_id ~= "" then
-    table.insert(argv, "--session-id")
-    table.insert(argv, tostring(params.session_id))
-  end
-  table.insert(argv, "--client-id")
-  table.insert(argv, tostring(params.client_id or ""))
-  table.insert(argv, "--delay-ms")
-  table.insert(argv, tostring(params.delay_ms or 0))
-  table.insert(argv, "--rex-bin")
-  table.insert(argv, util.resolve_rex_bin(cfg))
-  local h, err = rex.exec.start(argv, { detach = true })
-  if not h then
-    log_error(cfg, "spawn_remote_router failed: " .. tostring(err))
+    log_error(cfg, "spawn_runner failed: " .. tostring(err))
   end
 end
 
@@ -129,22 +89,24 @@ local function dispatch_trigger(ctx, cfg, delay_ms)
       args = {},
     })
     if proc then
-      if not detect.from_process(proc, cfg.agents) then
+      local info = detect.from_process(proc, cfg.agents)
+      if not info then
         return
       end
       if is_remote then
-        spawn_remote_router(cfg, {
+        spawn_runner(cfg, {
+          mode = "remote",
           server = ctx.server,
           session_id = ctx.session_id,
           block_id = ctx.block_id,
-          client_id = ctx.client_id or "",
+          agent = info.agent,
           delay_ms = delay_ms,
         })
       else
-        spawn_local_runner(cfg, {
+        spawn_runner(cfg, {
+          mode = "prompt",
           session_id = ctx.session_id,
           block_id = ctx.block_id,
-          client_id = ctx.client_id or "",
           delay_ms = delay_ms,
         })
       end
@@ -152,12 +114,12 @@ local function dispatch_trigger(ctx, cfg, delay_ms)
     end
   end
 
-  -- Block is not on the local server (or process probe failed); route to the owning remote Rex host.
-  spawn_remote_router(cfg, {
+  -- Block is not on the local server (or process probe failed); route to the owning remote host.
+  spawn_runner(cfg, {
+    mode = "remote",
     server = is_remote and ctx.server or "",
     session_id = ctx.session_id or "",
     block_id = ctx.block_id,
-    client_id = ctx.client_id or "",
     delay_ms = delay_ms,
   })
 end
@@ -191,7 +153,7 @@ function M.setup(opts)
     end,
   }
 
-  -- Privacy probe called by remote `rex-agent-fork route` BEFORE sending clipboard text.
+  -- Privacy probe called by remote runner BEFORE reading or shipping clipboard text.
   rex.action{
     name = "agent_fork_check",
     title = "Agent Fork: Check Whether Pane Runs an Agent CLI",
@@ -255,7 +217,7 @@ function M.setup(opts)
     end,
   }
 
-  -- Remote direct-fork entrypoint called by `rex-agent-fork route` after the
+  -- Remote direct-fork entrypoint called by `runner.lua` (mode=remote) after the
   -- user confirms in the home server's native `rex.ui.pick` modal.
   rex.action{
     name = "agent_fork_execute",
@@ -283,7 +245,7 @@ function M.setup(opts)
         return { ok = false, err = "failed to write payload: " .. tostring(perr) }
       end
 
-      spawn_local_runner(live_cfg, {
+      spawn_runner(live_cfg, {
         mode = "execute",
         session_id = session_id,
         block_id = block_id,
