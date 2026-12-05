@@ -29,9 +29,7 @@ M.defaults = {
   -- Set to {} to show only Fork right / Fork down (you can always type any custom prompt).
   presets = {
     "Explain this",
-    "Fix this",
-    "Investigate root cause",
-    "Write a test for this",
+    "Review this",
   },
 
   -- Default split direction: "right" or "down".
