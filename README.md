@@ -4,6 +4,12 @@ Highlight text in **Claude Code**, **Codex**, or **agy** inside [Superlogical Re
 
 100% pure Lua + Rex native APIs — zero Python, zero daemons, zero external dependencies.
 
+
+
+https://github.com/user-attachments/assets/b88dc520-1a81-40ea-a22b-bc68e9be23e0
+
+
+
 ## How it works
 
 Everything runs on demand from Rex's own `init.lua`.
